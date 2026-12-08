@@ -11,9 +11,11 @@ import io
 import json
 import os
 from pathlib import Path
+import ssl
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import urllib.error
 
 sys.dont_write_bytecode = True
@@ -520,6 +522,132 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn('INCONCLUSIVE', out)
         self.assertIn('Summary: 0 ok, 0 warn, 0 fail, 1 inconclusive, 0 info (1 items)', out)
+
+
+class ProxyFallbackTests(unittest.TestCase):
+    def _ok_resp(self, payload):
+        return FakeResponse(200, json.dumps(payload).encode())
+
+    def test_scenario_a_loopback_proxy_ssleoferror_falls_back_to_direct(self):
+        for proxy_val in ('http://127.0.0.1:7890', 'http://localhost:7890', 'http://[::1]:7890'):
+            for exc in (
+                ssl.SSLEOFError(8, 'EOF occurred in violation of protocol'),
+                urllib.error.URLError(ssl.SSLEOFError(8, 'UNEXPECTED_EOF_WHILE_READING')),
+            ):
+                with self.subTest(proxy=proxy_val, exc=type(exc).__name__):
+                    proxy_calls, direct_calls, warnings = [], [], []
+                    payload = crossref_work(SIR, SIR_TITLE)[1]
+
+                    class FakeDirectOpener:
+                        def open(self, req, timeout):
+                            direct_calls.append((req.full_url, timeout))
+                            return self._resp()
+
+                        def _resp(self):
+                            return FakeResponse(200, json.dumps(payload).encode())
+
+                    def fake_urlopen(req, timeout):
+                        proxy_calls.append((req.full_url, timeout))
+                        raise exc
+
+                    with (
+                        mock.patch('urllib.request.getproxies', return_value={'https': proxy_val}),
+                        mock.patch('urllib.request.proxy_bypass', return_value=False),
+                        mock.patch('urllib.request.urlopen', side_effect=fake_urlopen),
+                        mock.patch('urllib.request.build_opener', return_value=FakeDirectOpener()) as build_mock,
+                    ):
+                        http = vr.Http(timeout=5, sleep=lambda _: None, warn=warnings.append)
+                        reply = http.get(vr.CROSSREF + '/' + SIR)
+                        self.assertEqual(reply.status, 200)
+                        self.assertEqual(len(proxy_calls), 1)
+                        self.assertEqual(len(direct_calls), 1)
+                        self.assertEqual(build_mock.call_count, 1)
+                        self.assertTrue(any('retrying direct without proxy' in w for w in warnings))
+                        # Subsequent request to the same host uses direct directly without failing on proxy again
+                        reply2 = http.get(vr.CROSSREF + '/10.1000/other')
+                        self.assertEqual(reply2.status, 200)
+                        self.assertEqual(len(proxy_calls), 1)
+                        self.assertEqual(len(direct_calls), 2)
+
+    def test_scenario_b_loopback_proxy_normal_response_keeps_proxy(self):
+        proxy_calls = []
+        payload = crossref_work(SIR, SIR_TITLE)[1]
+
+        def fake_urlopen(req, timeout):
+            proxy_calls.append(req.full_url)
+            return self._ok_resp(payload)
+
+        with (
+            mock.patch('urllib.request.getproxies', return_value={'https': 'http://127.0.0.1:7890'}),
+            mock.patch('urllib.request.proxy_bypass', return_value=False),
+            mock.patch('urllib.request.urlopen', side_effect=fake_urlopen),
+            mock.patch('urllib.request.build_opener') as build_mock,
+        ):
+            http = vr.Http(timeout=5, sleep=lambda _: None)
+            reply = http.get(vr.CROSSREF + '/' + SIR)
+            self.assertEqual(reply.status, 200)
+            self.assertEqual(len(proxy_calls), 1)
+            build_mock.assert_not_called()
+
+    def test_scenario_c_non_loopback_corporate_proxy_ssleoferror_is_not_bypassed(self):
+        eof = urllib.error.URLError(ssl.SSLEOFError(8, 'EOF occurred'))
+        with (
+            mock.patch('urllib.request.getproxies', return_value={'https': 'http://proxy.corp.example:8080'}),
+            mock.patch('urllib.request.proxy_bypass', return_value=False),
+            mock.patch('urllib.request.urlopen', side_effect=eof) as urlopen_mock,
+            mock.patch('urllib.request.build_opener') as build_mock,
+        ):
+            http = vr.Http(timeout=5, sleep=lambda _: None)
+            reply = http.get(vr.CROSSREF + '/' + SIR)
+            self.assertIsNone(reply.status)
+            self.assertIn('SSLEOFError', reply.error)
+            self.assertEqual(urlopen_mock.call_count, 1)
+            build_mock.assert_not_called()
+
+    def test_scenario_d_cli_bypass_loopback_proxy_flag(self):
+        payload = crossref_work(SIR, SIR_TITLE)[1]
+        direct_urls = []
+
+        class FakeDirectOpener:
+            def open(self, req, timeout):
+                direct_urls.append(req.full_url)
+                return FakeResponse(200, json.dumps(payload).encode())
+
+        with (
+            mock.patch('urllib.request.getproxies', return_value={'https': 'http://127.0.0.1:7890'}),
+            mock.patch('urllib.request.proxy_bypass', return_value=False),
+            mock.patch('urllib.request.urlopen') as urlopen_mock,
+            mock.patch('urllib.request.build_opener', return_value=FakeDirectOpener()),
+        ):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                code = vr.main(['--no-openalex', '--bypass-loopback-proxy', '--json', SIR],
+                               sleep=lambda _: None, progress=False)
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out.getvalue())['summary']['ok'], 1)
+            urlopen_mock.assert_not_called()
+            self.assertEqual(direct_urls, [vr.CROSSREF + '/' + SIR])
+
+        # Explicit --bypass-loopback-proxy still never bypasses a non-loopback corporate proxy
+        corp_urls = []
+
+        def fake_corp_urlopen(req, timeout):
+            corp_urls.append(req.full_url)
+            return self._ok_resp(payload)
+
+        with (
+            mock.patch('urllib.request.getproxies', return_value={'https': 'http://proxy.corp.example:8080'}),
+            mock.patch('urllib.request.proxy_bypass', return_value=False),
+            mock.patch('urllib.request.urlopen', side_effect=fake_corp_urlopen),
+            mock.patch('urllib.request.build_opener') as build_mock,
+        ):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                code = vr.main(['--no-openalex', '--bypass-loopback-proxy', '--json', SIR],
+                               sleep=lambda _: None, progress=False)
+            self.assertEqual(code, 0)
+            self.assertEqual(corp_urls, [vr.CROSSREF + '/' + SIR])
+            build_mock.assert_not_called()
 
 
 if __name__ == '__main__':

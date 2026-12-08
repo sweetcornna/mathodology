@@ -33,6 +33,7 @@ import http.client
 import json
 from pathlib import Path
 import re
+import ssl
 import sys
 import time
 import unicodedata
@@ -480,7 +481,62 @@ class Reply:
         return self.error or f'HTTP {self.status}'
 
 
-def default_fetch(request, timeout):
+LOOPBACK_PROXY_HOSTS = {'127.0.0.1', 'localhost', '::1'}
+
+
+def _loopback_proxy(url=None):
+    """Return the active proxy string if ``url`` routes through a local loopback proxy."""
+    try:
+        proxies = urllib.request.getproxies()
+    except (OSError, ValueError):
+        return None
+    if not proxies:
+        return None
+    schemes = ('https', 'http', 'all')
+    if url:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname or ''
+        try:
+            if host and urllib.request.proxy_bypass(host):
+                return None
+        except (OSError, ValueError):
+            pass
+        scheme = (parts.scheme or 'https').lower()
+        schemes = (scheme, 'all')
+    for scheme in schemes:
+        raw = str(proxies.get(scheme) or '').strip()
+        if not raw:
+            continue
+        proxy_host = urllib.parse.urlsplit(raw if '://' in raw else f'http://{raw}').hostname
+        if (proxy_host or '').lower() in LOOPBACK_PROXY_HOSTS:
+            return raw
+        return None
+    return None
+
+
+def _is_ssl_eof(exc):
+    """Return True if ``exc`` or its cause/reason chain represents a TLS EOF handshake failure."""
+    seen, cur = set(), exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, ssl.SSLEOFError):
+            return True
+        if isinstance(cur, ssl.SSLError) and (
+            getattr(cur, 'errno', None) == ssl.SSL_ERROR_EOF or 'EOF' in str(cur).upper()
+        ):
+            return True
+        cur = getattr(cur, 'reason', None) or cur.__cause__ or cur.__context__
+    return False
+
+
+def _direct_opener():
+    """Return a urllib opener that bypasses OS/environment proxy settings."""
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def default_fetch(request, timeout, *, direct=False, opener=None):
+    if direct:
+        return (opener or _direct_opener()).open(request, timeout=timeout)
     return urllib.request.urlopen(request, timeout=timeout)  # follows redirects
 
 
@@ -495,11 +551,49 @@ class Http:
     """Polite GET client: paced requests, small backoff on 429/5xx, network errors never raised."""
 
     def __init__(self, fetch=None, timeout=15.0, interval=0.34, retries=2,
-                 sleep=time.sleep, clock=time.monotonic):
-        self.fetch, self.timeout, self.interval, self.retries = fetch or default_fetch, timeout, interval, retries
+                 sleep=time.sleep, clock=time.monotonic, bypass_loopback_proxy=False, warn=None):
+        self._custom_fetch = fetch is not None
+        self.fetch = fetch or default_fetch
+        self.timeout, self.interval, self.retries = timeout, interval, retries
         self.sleep, self.clock = sleep, clock
+        self.bypass_loopback_proxy = bypass_loopback_proxy
+        self._warn = warn or (lambda msg: print(msg, file=sys.stderr))
         self._next = 0.0
         self._network_failures = {}
+        self._direct_hosts = set()
+        self._opener = None
+
+    def _get_direct_opener(self):
+        if self._opener is None:
+            self._opener = _direct_opener()
+        return self._opener
+
+    def _open(self, request, *, direct=False):
+        if self._custom_fetch:
+            return self.fetch(request, self.timeout)
+        if direct:
+            return self.fetch(request, self.timeout, direct=True, opener=self._get_direct_opener())
+        return self.fetch(request, self.timeout)
+
+    def _send(self, url, host, headers):
+        request = urllib.request.Request(url, headers=headers)
+        if self._custom_fetch:
+            return self._open(request)
+        loopback = _loopback_proxy(url)
+        use_direct = host in self._direct_hosts or (self.bypass_loopback_proxy and bool(loopback))
+        try:
+            return self._open(request, direct=use_direct)
+        except urllib.error.HTTPError:
+            raise
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            if not use_direct and loopback and _is_ssl_eof(exc):
+                self._direct_hosts.add(host)
+                self._warn(
+                    f'warning: {host}: SSLEOFError via loopback proxy ({loopback}); '
+                    'retrying direct without proxy'
+                )
+                return self._open(request, direct=True)
+            raise
 
     def _pace(self):
         now = self.clock()
@@ -517,7 +611,7 @@ class Http:
             self._pace()
             reply_headers = {}
             try:
-                with self.fetch(urllib.request.Request(url, headers=headers), self.timeout) as resp:
+                with self._send(url, host, headers) as resp:
                     status, body = resp.status, resp.read()
             except urllib.error.HTTPError as exc:
                 status, body, reply_headers = exc.code, b'', exc.headers or {}
@@ -1155,6 +1249,8 @@ def main(argv=None, fetch=None, sleep=time.sleep, progress=None):
     parser.add_argument('--timeout', type=float, default=15.0, help='seconds per request (default 15)')
     parser.add_argument('--max', type=int, default=None, metavar='N', help='cap the number of lookups')
     parser.add_argument('--no-openalex', action='store_true', help='skip the OpenAlex retraction lookup')
+    parser.add_argument('--bypass-loopback-proxy', action='store_true',
+                        help='bypass a local loopback proxy (127.0.0.1/localhost/::1) upfront instead of waiting for SSLEOFError')
     args = parser.parse_args(argv)
     if args.timeout <= 0:
         parser.error('--timeout must be positive')
@@ -1184,8 +1280,13 @@ def main(argv=None, fetch=None, sleep=time.sleep, progress=None):
     if hasattr(sys.stdout, 'reconfigure'):
         sys.stdout.reconfigure(errors='replace')
     show = sys.stderr.isatty() if progress is None else progress
-    checker = Checker(Resolver(Http(fetch, timeout=args.timeout, sleep=sleep), openalex=not args.no_openalex),
-                      max_lookups=args.max)
+    checker = Checker(
+        Resolver(
+            Http(fetch, timeout=args.timeout, sleep=sleep, bypass_loopback_proxy=args.bypass_loopback_proxy),
+            openalex=not args.no_openalex,
+        ),
+        max_lookups=args.max,
+    )
     groups = []
     for index, (label, suffix, text) in enumerate(sources, 1):
         if show:
