@@ -470,6 +470,76 @@ class ResolverTests(unittest.TestCase):
         self.assertEqual(len(net.calls), 1)
 
 
+class TypstTests(unittest.TestCase):
+    def test_recursive_include_and_cycle_protection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sub = root / 'chapters'
+            nested = sub / 'nested'
+            nested.mkdir(parents=True)
+            main_typ = root / 'main.typ'
+            sec1 = sub / 'sec1.typ'
+            sec2 = nested / 'sec2.typ'
+            main_typ.write_text('#include "chapters/sec1.typ"\n// #include "chapters/ignored.typ"\n@kermack1927\n')
+            sec1.write_text('#include "nested/sec2.typ"\n#include "../main.typ"\n@vaswani2017\n')
+            sec2.write_text('#include "../../main.typ"\n#cite(<lecun2015>)\n')
+
+            sources = vr.collect_typst_sources(main_typ)
+            self.assertEqual(sources, [main_typ.resolve(), sec1.resolve(), sec2.resolve()])
+            keys, _ = vr.extract_typst_citations(main_typ)
+            self.assertEqual(keys, {'kermack1927', 'vaswani2017', 'lecun2015'})
+
+    def test_filters_internal_labels_structural_prefixes_and_imports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            main_typ = root / 'main.typ'
+            sec = root / 'sec.typ'
+            main_typ.write_text(
+                '#import "@preview/cetz:0.2.0": canvas\n'
+                '#include "sec.typ"\n'
+                '= Introduction <custom-label>\n'
+                'See @fig-1, @tab-summary, @eq-loss, @sec-method, @custom-label, and @doe2025.\n'
+                'Contact user@example.com or visit "https://example.com/@ignored".\n'
+                '// @commented_out\n'
+                '/* @block_commented */\n'
+                '`@raw_code_ref`\n'
+            )
+            sec.write_text('Further details #cite(<doe2025>, form: "prose") and @missing2026.\n')
+            keys, sources = vr.extract_typst_citations(main_typ)
+            self.assertEqual(len(sources), 2)
+            self.assertEqual(keys, {'doe2025', 'missing2026'})
+
+    def test_audit_typst_offline_bidirectional_and_strict_orphans(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            main_typ = root / 'main.typ'
+            sec = root / 'sec.typ'
+            bib = root / 'refs.bib'
+            main_typ.write_text('#include "sec.typ"\n= Intro <intro>\n@intro @fig-1 @doe2025\n')
+            sec.write_text('Also @unknown2026.\n')
+            bib.write_text(
+                '@article{doe2025, title={Valid Study}, doi={10.1098/rspa.1927.0118}}\n'
+                '@article{orphan2024, title={Unused Entry}, doi={10.1000/unused}}\n'
+            )
+            rc, report = vr.audit_typst_offline(main_typ, bib)
+            self.assertEqual(rc, 1)
+            self.assertEqual(report['sources_scanned'], 2)
+            self.assertEqual(report['bib_entries'], 2)
+            self.assertEqual(report['cited_keys'], 2)
+            self.assertTrue(any("'@unknown2026'" in f for f in report['failures']))
+            self.assertTrue(any("'orphan2024'" in w for w in report['warnings']))
+
+            sec.write_text('All resolved.\n')
+            rc_warn, report_warn = vr.audit_typst_offline(main_typ, bib, strict_orphans=False)
+            self.assertEqual(rc_warn, 0)
+            self.assertEqual(report_warn['failures'], [])
+            self.assertEqual(len(report_warn['warnings']), 1)
+
+            rc_strict, report_strict = vr.audit_typst_offline(main_typ, bib, strict_orphans=True)
+            self.assertEqual(rc_strict, 1)
+            self.assertTrue(any("'orphan2024'" in f for f in report_strict['failures']))
+
+
 class CliTests(unittest.TestCase):
     def run_cli(self, *argv, routes=()):
         out, net = io.StringIO(), FakeNet(routes)
@@ -513,6 +583,60 @@ class CliTests(unittest.TestCase):
             self.assertNotIn('authors_all', item)
         self.assertEqual(report['items'][0]['openalex']['status'], 'disabled')
         self.assertEqual((report['items'][1]['location'], report['items'][1]['state']), ('line 1', 'not_found'))
+
+    def test_offline_typst_cli_json_and_strict_orphans(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sub = root / 'sections'
+            sub.mkdir()
+            main_typ = root / 'main.typ'
+            sec = sub / 'method.typ'
+            bib = root / 'refs.bib'
+            main_typ.write_text('#include "sections/method.typ"\n= Model <model-sec>\nSee @model-sec @fig-2 @doe2025.\n')
+            sec.write_text('Check #cite(<smith2024>).\n')
+            bib.write_text(
+                '@article{doe2025, title={Study A}, doi={10.1098/rspa.1927.0118}}\n'
+                '@article{smith2024, title={Study B}, doi={10.1000/smith}}\n'
+                '@article{unused2023, title={Orphan}}\n'
+            )
+            code, out = self.run_cli('--offline', '--json', str(main_typ), str(bib))
+            self.assertEqual(code, 0)
+            report = json.loads(out)
+            self.assertEqual(report['summary']['fail'], 0)
+            self.assertEqual(report['summary']['warn'], 1)
+
+            code_strict, out_strict = self.run_cli('--offline', '--strict-orphans', '--json', str(main_typ), str(bib))
+            self.assertEqual(code_strict, 1)
+            report_strict = json.loads(out_strict)
+            self.assertEqual(report_strict['summary']['fail'], 1)
+
+    def test_online_typst_scans_includes_and_checks_bib_citations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sec = root / 'sec.typ'
+            main_typ = root / 'main.typ'
+            bib = root / 'refs.bib'
+            sec.write_text('Prose DOI https://doi.org/10.1098/rspa.1927.0118 and @kermack1927.\n')
+            main_typ.write_text('#include "sec.typ"\nSee @fig-1 and @missing_key.\n')
+            bib.write_text(
+                '@article{kermack1927, title={A contribution to the mathematical theory of epidemics}, '
+                'author={Kermack, W. O.}, year={1927}, doi={10.1098/rspa.1927.0118}}\n'
+            )
+            code, out = self.run_cli('--no-openalex', '--json', str(main_typ), str(bib),
+                                     routes=[(CR + '10.1098', crossref_work(SIR, SIR_TITLE))])
+            self.assertEqual(code, 1)
+            report = json.loads(out)
+            self.assertEqual(report['summary']['ok'], 2)  # bib entry + prose DOI in included sec.typ
+            self.assertEqual(report['summary']['fail'], 1)  # @missing_key
+
+    def test_strict_inconclusive_exits_1_while_default_exits_0(self):
+        down = urllib.error.URLError(OSError('no route'))
+        code_default, _ = self.run_cli('--no-openalex', 'doi:10.1000/x', routes=[(CR, down), (RA, down)])
+        self.assertEqual(code_default, 0)
+        code_strict, out_strict = self.run_cli('--no-openalex', '--strict-inconclusive', '--json', 'doi:10.1000/x',
+                                               routes=[(CR, down), (RA, down)])
+        self.assertEqual(code_strict, 1)
+        self.assertEqual(json.loads(out_strict)['summary']['inconclusive'], 1)
 
     def test_text_output_and_network_failure_exit_0(self):
         down = urllib.error.URLError(OSError('no route'))
