@@ -51,4 +51,7 @@ image2 回答和文件所有权。小任务可由一个 agent 完成。
 
 提交前用 [参考文献核验脚本](../.claude/skills/mathodology-evidence-search/scripts/verify_refs.py)
 检查参考文献和论文源文件。按请求交付论文、图表、代码或计算说明、已核实引用和复现步骤，遵守本次比赛
-的匿名、页数和 AI 使用要求。已有成果可以直接继续，不需要补建阶段日志。
+的匿名、页数和 AI 使用要求。源码和论文遵守
+[署名约定](../.claude/skills/mathodology-workbench/SKILL.md#source-and-paper-attribution)，
+去掉 Agent、模型、工具或工作区的生成署名，在赛事指定位置保留必要的 AI 使用披露。
+已有成果可以直接继续，不需要补建阶段日志。

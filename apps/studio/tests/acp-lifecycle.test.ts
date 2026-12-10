@@ -129,10 +129,14 @@ describe('ACP permission and cancellation lifecycle', () => {
   })
 
   it.each(['ask', 'acceptEdits'] as const)('resumes no-mode ACP agents with %s permission callbacks', async (permissionMode) => {
-    const app = server({ permissionMode, resumeId: 'existing-session' })
+    const rule = 'Keep source files and papers free of generation signatures.'
+    const app = server({ permissionMode, resumeId: 'existing-session', systemAppend: rule })
     await app.initialize()
     await app.newSession({})
-    expect(app.sent.at(-1)).toMatchObject({ method: 'session/prompt', params: { sessionId: 'existing-session' } })
+    expect(app.sent.at(-1)).toMatchObject({
+      method: 'session/prompt',
+      params: { sessionId: 'existing-session', prompt: [{ type: 'text', text: rule + '\n\n---\n\n' + request.prompt }] }
+    })
     expect(app.sent.some((frame) => frame.method === 'session/set_mode')).toBe(false)
     await app.respond('session/prompt', { stopReason: 'end_turn' })
     expect(app.events.at(-1)).toMatchObject({ kind: 'turn.completed', ok: true })

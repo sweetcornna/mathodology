@@ -64,5 +64,7 @@ problems. Correct material errors and disclose uncertainty.
 Before submitting, run the [reference checker](../.claude/skills/mathodology-evidence-search/scripts/verify_refs.py)
 on the bibliography and paper source. Deliver the requested paper, figures, code
 or calculation notes, verified references and reproduction instructions. Follow the actual contest's anonymity,
-page and AI-use requirements. Do not add artifacts solely to satisfy a generic
+page and AI-use requirements. Apply the
+[source and paper attribution rule](../.claude/skills/mathodology-workbench/SKILL.md#source-and-paper-attribution)
+to editable files and metadata. Do not add artifacts solely to satisfy a generic
 workflow. Existing useful work can be resumed without rebuilding a phase history.

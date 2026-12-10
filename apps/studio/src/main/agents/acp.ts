@@ -527,7 +527,7 @@ export function acpAdapter(spec: { id: string; name: string; bins: string[]; acp
         })
 
         // ACP has no system prompt; Studio's note leads the first message of a conversation.
-        const text = req.systemAppend && !resumed ? `${req.systemAppend}\n\n---\n\n${req.prompt}` : req.prompt
+        const text = req.systemAppend ? `${req.systemAppend}\n\n---\n\n${req.prompt}` : req.prompt
         const started = Date.now()
         cancelStartup()
         prompting = true

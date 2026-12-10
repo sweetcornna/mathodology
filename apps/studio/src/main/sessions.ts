@@ -17,6 +17,7 @@ import { ADAPTERS } from './agents/registry'
 import { stageAttachments } from './attachments'
 import { bounded } from './agents/supervisor'
 import { textQuestion } from './agents/text-question'
+import { CONTEST_ARTIFACT_RULE } from './kit'
 import type { Store } from './store'
 
 export { ADAPTERS }
@@ -25,7 +26,8 @@ const STUDIO_PREAMBLE = `You are working inside Mathodology Studio, a desktop wo
 The user reads your replies in a Markdown renderer with LaTeX ($...$ inline, $$...$$ display) and sees your tool calls as cards.
 The working directory is the contest project; its AGENTS.md describes the folder layout and the Mathodology skills to use.
 Write files inside the project, keep computations reproducible, and mention the paths of figures, tables and papers you create.
-When you need a decision or clarification from the user, use your native question tool if available. Otherwise end your reply with a short, direct question addressed to the user on its own line.`
+When you need a decision or clarification from the user, use your native question tool if available. Otherwise end your reply with a short, direct question addressed to the user on its own line.
+${CONTEST_ARTIFACT_RULE}`
 
 /** Agent errors meaning the stored conversation id no longer exists on its side. */
 const RESUME_FAILED = /no (previous )?sessions? found|no conversation found|session .*not found|error resuming session/i
@@ -373,8 +375,8 @@ export class SessionManager {
             ...launch,
             prompt,
             newSessionId,
-            // Some CLIs take this as a system prompt each run; the others only need it once per thread.
-            systemAppend: adapter.systemPromptEachTurn || !resumeId ? STUDIO_PREAMBLE : undefined,
+            // Repeat the artifact rule on resume so it also applies to threads started with an older kit.
+            systemAppend: adapter.systemPromptEachTurn || !resumeId ? STUDIO_PREAMBLE : CONTEST_ARTIFACT_RULE,
             env
           },
           {

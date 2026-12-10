@@ -51,6 +51,16 @@ unclear or points to a contest without a skeleton (华数杯 and others take
 dialog, keep it unless the user says otherwise. `init` never replaces an
 existing `paper/main.tex`.
 
+## Source and paper attribution
+
+Keep all source files and papers you create or edit, including drafts and
+generated files, free of agent self-identification and generation signatures.
+Omit the agent, model, provider, Mathodology, and project or workspace name
+when used as credits or generation labels in comments, headers, footers,
+author fields, and metadata. Preserve genuine authorship, citations, and names
+needed to identify the research. Put any required AI-use disclosure in the
+location specified by the submission rules.
+
 ## Results contract
 
 Experiment code writes one JSON file per question or analysis:

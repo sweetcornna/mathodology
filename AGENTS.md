@@ -23,6 +23,13 @@ isolated work: brief one with a concrete question and evidence, and ask for
 findings, artifacts and limitations in ordinary prose. A small task is done by
 a single agent.
 
+## Source and paper attribution
+
+Keep source code and papers free of signatures or generation labels naming your
+agent, model, provider, Mathodology, or the project or workspace. Use the
+[Workbench attribution rule](.claude/skills/mathodology-workbench/SKILL.md#source-and-paper-attribution)
+for comments, authorship fields, and metadata as well as visible text.
+
 ## Figures
 
 Load `mathodology-figure-presets` before figure work. It owns the image2

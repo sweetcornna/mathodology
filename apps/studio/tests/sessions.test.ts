@@ -6,6 +6,7 @@ import type { Project, Settings } from '@shared/types'
 import type { AgentAdapter, TurnRequest, TurnSink } from '../src/main/agents/base'
 import { textQuestion } from '../src/main/agents/text-question'
 import { ArtifactStore } from '../src/main/artifacts'
+import { CONTEST_ARTIFACT_RULE } from '../src/main/kit'
 import { ADAPTERS, SessionManager } from '../src/main/sessions'
 import { Store } from '../src/main/store'
 
@@ -72,6 +73,29 @@ function setup() {
   const session = manager.create({ projectId: 'p1', agent: 'claude', permissionMode: 'ask' })
   return { data, project, store, manager, session, changed }
 }
+
+it('sends the attribution rule in new and resumed Studio turns', async () => {
+  const { manager, project, store } = setup()
+  const session = manager.create({ projectId: project.id, agent: 'codex', permissionMode: 'ask' })
+  const start = vi.spyOn(ADAPTERS.codex, 'start').mockImplementation((_req, sink) => {
+    sink.nativeSession('fixture-thread')
+    sink.emit({ kind: 'turn.completed', ok: true })
+    return { interrupt() {}, respondPermission() {}, done: Promise.resolve() }
+  })
+  try {
+    await manager.send({ sessionId: session.id, text: 'Start a draft', attachments: [] })
+    await vi.waitFor(() => expect(manager.isRunning(session.id)).toBe(false))
+    expect(start.mock.calls[0][0].systemAppend).toContain(CONTEST_ARTIFACT_RULE)
+    await manager.send({ sessionId: session.id, text: 'Continue the draft', attachments: [] })
+    await vi.waitFor(() => expect(manager.isRunning(session.id)).toBe(false))
+    expect(start.mock.calls[1][0]).toMatchObject({ resumeId: 'fixture-thread', systemAppend: CONTEST_ARTIFACT_RULE })
+    expect(store.events(session.id).filter((event) => event.kind === 'user.message').map((event) => event.text))
+      .toEqual(['Start a draft', 'Continue the draft'])
+  } finally {
+    start.mockRestore()
+    store.flush()
+  }
+})
 
 describe('agent questions in a session', () => {
   function questionAgent() {

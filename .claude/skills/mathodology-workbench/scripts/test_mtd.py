@@ -1267,11 +1267,12 @@ class ContestTests(unittest.TestCase):
     def issues(self, ws):
         return contest.check(ws, latex.load(ws))
 
-    def test_every_profile_has_a_template_that_cites_results(self):
-        for name in contest.NAMES:
-            text = (self.TEMPLATES / name / 'main.tex').read_text(encoding='utf-8')
-            self.assertIn('\\input{results}', text, name)
-            self.assertIn('\\graphicspath{{../figures/}}', text, name)
+    def test_paper_templates_cite_results_without_workspace_branding(self):
+        for directory in [self.TEMPLATES.parent, *(self.TEMPLATES / name for name in contest.NAMES)]:
+            text = (directory / 'main.tex').read_text(encoding='utf-8')
+            self.assertIn('\\input{results}', text, directory.name)
+            self.assertIn('\\graphicspath{{../figures/}}', text, directory.name)
+            self.assertNotIn('mathodology', text.casefold(), directory.name)
 
     def test_init_writes_the_contest_template_and_config(self):
         with tempfile.TemporaryDirectory() as tmp:

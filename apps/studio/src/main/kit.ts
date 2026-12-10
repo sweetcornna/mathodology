@@ -105,9 +105,20 @@ export function readKit(root: string): KitInfo {
   return { source: root, skills, roles, workflows }
 }
 
+export const CONTEST_ARTIFACT_RULE =
+  'Keep every source file and paper you create or edit free of self-attribution, including drafts and generated files. ' +
+  'Leave your agent, model and provider, Mathodology Studio, and the workspace or project name out of comments, headers, footers, author fields and metadata used as signatures or generation labels. ' +
+  'Preserve genuine authorship and research identifiers. Put any required AI-use disclosure in the location specified by the submission rules.'
+
 const PROJECT_AGENTS_MD = `# Contest project
 
 This folder is a mathematical-modeling contest workspace set up by Mathodology Studio.
+
+## Source and paper attribution
+
+${CONTEST_ARTIFACT_RULE}
+
+## Working in this project
 
 - Skills: \`.claude/skills/\` (Codex copy in \`.agents/skills/\`). Start with
   \`mathodology-whole-project\`; use \`mathodology-figure-presets\` before figure work,

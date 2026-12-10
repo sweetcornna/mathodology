@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { parseReport, pythonCandidates, runChecks, workbenchScript } from '../src/main/checks'
-import { CONTEST_TEMPLATES, EMPTY_RESULTS_TEX, HOOK_COMMAND, installContestPaper, installKit, mergeHooks, WORKBENCH } from '../src/main/kit'
+import { CONTEST_ARTIFACT_RULE, CONTEST_TEMPLATES, EMPTY_RESULTS_TEX, HOOK_COMMAND, installContestPaper, installKit, mergeHooks, WORKBENCH } from '../src/main/kit'
 
 const kitRoot = resolve(__dirname, '../../..')
 const spec = JSON.parse(readFileSync(join(kitRoot, WORKBENCH, 'hooks/hooks.json'), 'utf8')).hooks
@@ -64,7 +64,11 @@ describe('installKit', () => {
     expect(result.installed).toContain('.claude/settings.json (workbench hooks)')
     const settings = JSON.parse(readFileSync(join(project, '.claude/settings.json'), 'utf8'))
     expect(settings.hooks.PreToolUse[0].hooks[0].command).toContain('$CLAUDE_PROJECT_DIR')
-    expect(readFileSync(join(project, 'AGENTS.md'), 'utf8')).toContain('mathodology-workbench')
+    const instructions = readFileSync(join(project, 'AGENTS.md'), 'utf8')
+    expect(instructions).toContain('mathodology-workbench')
+    expect(instructions).toContain(CONTEST_ARTIFACT_RULE)
+    expect(readFileSync(join(project, 'CLAUDE.md'), 'utf8')).toBe('@AGENTS.md\n')
+    expect(readFileSync(join(project, 'GEMINI.md'), 'utf8')).toBe('@AGENTS.md\n')
   })
 
   it('creates the chosen contest paper template and records the contest', () => {

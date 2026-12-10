@@ -21,8 +21,8 @@ Work in the user's chosen directory or an ignored `work/` directory in this
 checkout. Produce only artifacts needed for the requested deliverable and keep
 numerical results traceable: `mtd.py init` sets up a workspace whose hooks keep
 results, figures and the paper consistent, and `mtd.py status` shows where an
-existing one stands. Use specialists where they help and the host allows
-it.
+existing one stands. Apply the [source and paper attribution rule](../mathodology-workbench/SKILL.md#source-and-paper-attribution)
+to all authored files. Use specialists where they help and the host allows it.
 
 ## Maintain and distribute
 

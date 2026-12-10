@@ -268,9 +268,10 @@ Permission modes map onto each CLI:
 Gemini CLI maps as before (`auto_edit`, `auto_edit`, `plan`, `yolo`). Neither
 Gemini CLI nor Antigravity CLI can ask for approval in print mode, so "Ask each
 time" accepts edits and declines commands; pi runs every tool, and its Plan only
-keeps it (and oh-my-pi, whose plan mode is terminal-only) to the read-only tools. ACP has no system prompt, so Studio's short
-note about the workbench leads the first message of each ACP conversation (and
-of each Antigravity CLI conversation). Codex's workspace-write sandbox is
+keeps it (and oh-my-pi, whose plan mode is terminal-only) to the read-only tools.
+Studio includes the source and paper attribution rule on every turn, including
+resumed conversations. For ACP and Antigravity CLI, the rule leads the prompt
+text, and the first turn also carries the workbench introduction. Codex's workspace-write sandbox is
 started with network access (`sandbox_workspace_write.network_access=true`),
 because modeling installs packages with pip and downloads data.
 
