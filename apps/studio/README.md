@@ -244,6 +244,18 @@ ships for programs, never a screen scraper or another vendor's wrapper.
 Google moved Gemini CLI's personal (free, AI Pro and Ultra) accounts to
 Antigravity CLI; Studio keeps Gemini CLI for API keys and enterprise licences.
 
+Studio shows questions above the composer. A protocol question resumes the
+current turn when answered. For a direct text question at the end of a completed
+reply, the card sends a normal message to the same conversation.
+
+| Agent route | Questions Studio can answer |
+| --- | --- |
+| Claude Code and both Qoder CLIs | `AskUserQuestion` with single choice, multiple choice and custom answers |
+| Codex | `item/tool/requestUserInput` and supported MCP forms |
+| pi and oh-my-pi | RPC selection, confirmation, text and editor dialogs. oh-my-pi also supports its structured questions and built-in forms |
+| ACP agents | Standard ACP form elicitation when the CLI supports it, plus the Cursor, Qwen Code, Kimi Code and Hermes question extensions |
+| Antigravity CLI and Gemini CLI | Reply to a direct text follow-up with a new message in the current conversation |
+
 Permission modes map onto each CLI:
 
 | Studio mode | Claude Code | Codex | Antigravity CLI | Qoder CLI | oh-my-pi | ACP agents |

@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto'
+import { REDACTED_ANSWER } from '@shared/types'
 import type { Connector, FileChange, ModelInfo, PermissionMode, SessionEventBody, TodoItem, ToolKind } from '@shared/types'
+import { acpFormQuestion, acpLegacyChoiceQuestion, CANCEL_PERMISSION, cursorUserQuestion, qwenUserQuestion, type AcpQuestionPrompt } from './acp-questions'
 import {
   classifyTool,
   parseJson,
@@ -73,6 +75,7 @@ export interface AcpPermissionOption {
 export class AcpUpdateParser {
   private block: { id: string; kind: 'text' | 'thinking'; text: string } | null = null
   private calls = new Map<string, { kind: string; done: boolean }>()
+  private secretCalls = new Set<string>()
   /** While `session/load` replays history, updates describe earlier turns and are skipped. */
   muted = false
 
@@ -129,7 +132,11 @@ export class AcpUpdateParser {
     const call = this.calls.get(callId)
     if (!call || call.done || (u.status !== 'completed' && u.status !== 'failed')) return
     call.done = true
-    this.sink.emit({ kind: 'tool.result', callId, output: toolOutput(u.content, u.rawOutput), isError: u.status === 'failed' })
+    this.sink.emit({
+      kind: 'tool.result', callId,
+      output: this.secretCalls.has(callId) ? REDACTED_ANSWER : toolOutput(u.content, u.rawOutput),
+      isError: u.status === 'failed'
+    })
   }
 
   update(u: Json): void {
@@ -174,6 +181,10 @@ export class AcpUpdateParser {
 
   kindOf(callId: string): string | undefined {
     return this.calls.get(callId)?.kind
+  }
+
+  redactResult(callId: string): void {
+    this.secretCalls.add(callId)
   }
 }
 
@@ -252,6 +263,10 @@ interface RpcError extends Error {
   code?: number
 }
 
+type PendingRequest =
+  | { rpcId: unknown; options: AcpPermissionOption[]; prompt?: never }
+  | { rpcId: unknown; prompt: AcpQuestionPrompt }
+
 export function acpAdapter(spec: { id: string; name: string; bins: string[]; acpArgs: string[] }): AgentAdapter {
   const { id, name } = spec
   return {
@@ -269,8 +284,8 @@ export function acpAdapter(spec: { id: string; name: string; bins: string[]; acp
       const parser = new AcpUpdateParser(sink)
       let nextId = 1
       const waiting = new Map<number, { resolve(v: Json): void; reject(e: RpcError): void }>()
-      /** Permission requests waiting for the user, by Studio request id. */
-      const pending = new Map<string, { rpcId: unknown; options: AcpPermissionOption[] }>()
+      /** Permission requests and questions waiting for the user, by Studio request id. */
+      const pending = new Map<string, PendingRequest>()
       let sessionId = ''
       let finished = false
       let interrupted = false
@@ -279,19 +294,75 @@ export function acpAdapter(spec: { id: string; name: string; bins: string[]; acp
       let failure: string | null = null
 
       const reply = (rpcId: unknown, result: Json): void => send({ jsonrpc: '2.0', id: rpcId, result })
+      const rpcError = (rpcId: unknown, code: number, message: string): void => send({ jsonrpc: '2.0', id: rpcId, error: { code, message } })
       const answer = (rpcId: unknown, options: AcpPermissionOption[], allow: boolean, always?: boolean): void => {
         const optionId = permissionOption(options, allow, always)
         reply(rpcId, { outcome: optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' } })
       }
 
+      const dismiss = (requestId: string, request: PendingRequest, replyToAgent: boolean): void => {
+        pending.delete(requestId)
+        if (replyToAgent) reply(request.rpcId, request.prompt?.cancel ?? CANCEL_PERMISSION)
+        sink.emit({ kind: 'permission.resolved', requestId, allow: false })
+      }
+
+      const ask = (rpcId: unknown, prompt: AcpQuestionPrompt, toolName: string, title: string, callId?: string): void => {
+        if (interrupted || finished) {
+          reply(rpcId, prompt.cancel)
+          return
+        }
+        parser.flush()
+        const requestId = randomUUID()
+        pending.set(requestId, { rpcId, prompt })
+        if (callId && prompt.questions.some((question) => question.secret)) parser.redactResult(callId)
+        sink.emit({
+          kind: 'permission.request', requestId, callId, title, toolName,
+          input: {}, questions: prompt.questions
+        })
+      }
+
       const onRequest = (msg: Json): void => {
         const method = String(msg.method)
         const params = (msg.params ?? {}) as Json
+        if (method === 'elicitation/create') {
+          const scopeValid = typeof params.sessionId === 'string'
+            ? sessionId && params.sessionId === sessionId
+            : typeof params.requestId === 'number' && waiting.has(params.requestId)
+          if (!scopeValid) {
+            rpcError(msg.id, -32602, 'The elicitation is not associated with this Studio session or request')
+            return
+          }
+          const prompt = acpFormQuestion(params)
+          if (prompt === 'decline') reply(msg.id, { action: 'decline' })
+          else if (!prompt) rpcError(msg.id, -32602, 'Only supported form elicitation schemas are accepted')
+          else ask(msg.id, prompt, method, typeof params.message === 'string' ? params.message : '',
+            typeof params.toolCallId === 'string' ? params.toolCallId : undefined)
+          return
+        }
+        if (id === 'cursor' && method === 'cursor/ask_question') {
+          const prompt = cursorUserQuestion(params)
+          if (!prompt || (params.sessionId && params.sessionId !== sessionId)) {
+            rpcError(msg.id, -32602, 'Invalid Cursor question')
+            return
+          }
+          ask(msg.id, prompt, method, typeof params.title === 'string' ? params.title : '',
+            typeof params.toolCallId === 'string' ? params.toolCallId : undefined)
+          return
+        }
         if (method === 'session/request_permission') {
           const toolCall = (params.toolCall ?? {}) as Json
-          parser.call(toolCall)
           const options = (Array.isArray(params.options) ? params.options : []) as AcpPermissionOption[]
           const callId = String(toolCall.toolCallId ?? '')
+          const prompt = id === 'qwen' ? qwenUserQuestion(toolCall, options)
+            : (id === 'kimi' || id === 'hermes')
+              ? acpLegacyChoiceQuestion(id, toolCall, toolOutput(toolCall.content, undefined), options)
+              : undefined
+          if (prompt !== undefined) {
+            if ((params.sessionId && params.sessionId !== sessionId) || !prompt) reply(msg.id, CANCEL_PERMISSION)
+            else ask(msg.id, prompt, 'ask_user_question', prompt.questions[0].question, callId || undefined)
+            return
+          }
+          parser.call(toolCall)
           const kind = typeof toolCall.kind === 'string' ? toolCall.kind : parser.kindOf(callId)
           const auto = autoDecision(req.permissionMode, kind)
           if (auto !== undefined || interrupted) {
@@ -313,13 +384,23 @@ export function acpAdapter(spec: { id: string; name: string; bins: string[]; acp
           return
         }
         // Studio offers no client file system or terminal; the agent uses its own tools.
-        send({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: `${method} is not supported by Mathodology Studio` } })
+        rpcError(msg.id, -32601, `${method} is not supported by Mathodology Studio`)
       }
 
       const onLine = (line: string): void => {
         const msg = parseJson(line)
         if (!msg) return
         if (msg.method && msg.id !== undefined) return onRequest(msg)
+        if (msg.method === '$/cancel_request') {
+          const id = (msg.params as Json | undefined)?.requestId
+          for (const [requestId, request] of pending) {
+            if (request.rpcId === id) {
+              dismiss(requestId, request, true)
+              break
+            }
+          }
+          return
+        }
         if (msg.method === 'session/update') {
           const params = (msg.params ?? {}) as Json
           if (!sessionId || params.sessionId === sessionId || !params.sessionId) parser.update((params.update ?? {}) as Json)
@@ -358,6 +439,7 @@ export function acpAdapter(spec: { id: string; name: string; bins: string[]; acp
       const finish = (body: Extract<SessionEventBody, { kind: 'turn.completed' }>): void => {
         if (finished) return
         finished = true
+        for (const [requestId, request] of pending) dismiss(requestId, request, true)
         parser.close()
         sink.emit(body)
         closeInput()
@@ -366,7 +448,7 @@ export function acpAdapter(spec: { id: string; name: string; bins: string[]; acp
       const run = async (): Promise<void> => {
         const init = await call('initialize', {
           protocolVersion: 1,
-          clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+          clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false, elicitation: { form: {} } },
           clientInfo: { name: 'mathodology-studio', title: 'Mathodology Studio', version: '0.1.0' }
         })
         if (interrupted || closed || finished) return
@@ -494,8 +576,7 @@ export function acpAdapter(spec: { id: string; name: string; bins: string[]; acp
 
       const done = exited.then(({ code, signal, stderr }) => {
         closed = true
-        for (const requestId of pending.keys()) sink.emit({ kind: 'permission.resolved', requestId, allow: false })
-        pending.clear()
+        for (const [requestId, request] of pending) dismiss(requestId, request, false)
         for (const w of waiting.values()) w.reject(new Error('exited'))
         waiting.clear()
         if (finished) return
@@ -519,11 +600,7 @@ export function acpAdapter(spec: { id: string; name: string; bins: string[]; acp
           if (interrupted || closed) return
           interrupted = true
           beginStop()
-          for (const [requestId, p] of pending) {
-            reply(p.rpcId, { outcome: { outcome: 'cancelled' } })
-            sink.emit({ kind: 'permission.resolved', requestId, allow: false })
-          }
-          pending.clear()
+          for (const [requestId, request] of pending) dismiss(requestId, request, true)
           if (prompting && !finished) send({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } })
           else {
             child.stdin.end()
@@ -532,9 +609,20 @@ export function acpAdapter(spec: { id: string; name: string; bins: string[]; acp
           cancelStartup()
           stop()
         },
-        respondPermission(requestId, allow, always) {
+        respondPermission(requestId, allow, always, raw) {
           const p = pending.get(requestId)
           if (!p) return
+          if (p.prompt) {
+            const detail = allow ? p.prompt.submit(raw) : undefined
+            if (allow && !detail) {
+              sink.emit({ kind: 'notice', level: 'warning', text: 'Please complete the agent question with valid answers.' })
+              return
+            }
+            pending.delete(requestId)
+            reply(p.rpcId, detail?.result ?? p.prompt.skip)
+            sink.emit({ kind: 'permission.resolved', requestId, allow, answers: detail?.answers })
+            return
+          }
           pending.delete(requestId)
           answer(p.rpcId, p.options, allow, always)
           sink.emit({ kind: 'permission.resolved', requestId, allow, always })

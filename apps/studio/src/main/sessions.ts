@@ -16,6 +16,7 @@ import { agentEnv, agentSettings, envFor, resolveBinary } from './agents/detect'
 import { ADAPTERS } from './agents/registry'
 import { stageAttachments } from './attachments'
 import { bounded } from './agents/supervisor'
+import { textQuestion } from './agents/text-question'
 import type { Store } from './store'
 
 export { ADAPTERS }
@@ -23,7 +24,8 @@ export { ADAPTERS }
 const STUDIO_PREAMBLE = `You are working inside Mathodology Studio, a desktop workbench for mathematical-modeling contests.
 The user reads your replies in a Markdown renderer with LaTeX ($...$ inline, $$...$$ display) and sees your tool calls as cards.
 The working directory is the contest project; its AGENTS.md describes the folder layout and the Mathodology skills to use.
-Write files inside the project, keep computations reproducible, and mention the paths of figures, tables and papers you create.`
+Write files inside the project, keep computations reproducible, and mention the paths of figures, tables and papers you create.
+When you need a decision or clarification from the user, use your native question tool if available. Otherwise end your reply with a short, direct question addressed to the user on its own line.`
 
 /** Agent errors meaning the stored conversation id no longer exists on its side. */
 const RESUME_FAILED = /no (previous )?sessions? found|no conversation found|session .*not found|error resuming session/i
@@ -37,6 +39,9 @@ export interface SessionHooks {
 }
 
 const QUEUE_LIMIT = 20
+const MESSAGE_QUESTION_PREFIX = 'message-question-'
+
+type MessageQuestion = Extract<SessionEvent, { kind: 'permission.request' }>
 
 /** Project-relative paths a file-writing tool call names, from its recorded changes or input. */
 function namedPaths(project: Project, call: Extract<SessionEventBody, { kind: 'tool.call' }>): string[] {
@@ -142,6 +147,8 @@ export class SessionManager {
     if (patch.agent !== undefined && patch.agent !== session.agent) {
       next.agent = patch.agent
       next.nativeSessionId = undefined
+      const followUp = this.pendingMessageQuestion(sessionId)
+      if (followUp) this.emit(sessionId, { kind: 'permission.resolved', requestId: followUp.requestId, allow: false })
     }
     return this.save(sessionId, next)
   }
@@ -161,6 +168,15 @@ export class SessionManager {
     return event
   }
 
+  private pendingMessageQuestion(sessionId: string): MessageQuestion | undefined {
+    const event = this.store.events(sessionId).findLast((event) =>
+      event.kind === 'user.message' ||
+      event.kind === 'permission.request' && event.questionTransport === 'message' ||
+      event.kind === 'permission.resolved' && event.requestId.startsWith(MESSAGE_QUESTION_PREFIX)
+    )
+    return event?.kind === 'permission.request' ? event : undefined
+  }
+
   send(input: SendMessageInput): Promise<void> {
     return this.admit(input)
   }
@@ -173,7 +189,7 @@ export class SessionManager {
     return this.admit({ sessionId, text: item.text, attachments: item.attachments }, itemId)
   }
 
-  private async admit(input: SendMessageInput, queuedId?: string): Promise<void> {
+  private async admit(input: SendMessageInput, queuedId?: string, answering?: string): Promise<void> {
     if (this.closing) throw new Error('Studio is shutting down')
     const session = this.store.session(input.sessionId)
     if (!session) throw new Error('Unknown session')
@@ -251,6 +267,7 @@ export class SessionManager {
     let turnSeq = 0
     const recordMessage = (): void => {
       staged ??= stageAttachments(project.path, input.attachments)
+      if (answering) this.emit(session.id, { kind: 'permission.resolved', requestId: answering, allow: true })
       turnSeq = this.emit(session.id, { kind: 'user.message', text: input.text, attachments: staged.paths }).seq
       if (staged.paths.length) this.hooks.filesChanged(project.id)
       started = true
@@ -261,6 +278,9 @@ export class SessionManager {
       const baseline = !attribution.overlap && this.capture(session.id, project, 'scan', { origin: 'external' })
       if (!queuedId) recordMessage()
       const calls = new Map<string, Extract<SessionEventBody, { kind: 'tool.call' }>>()
+      const pending = new Set<string>()
+      const nativeQuestions = new Set<string>()
+      let lastAssistantText = ''
       let continueQueue = false
       const captures = new Set<Promise<void>>()
       let completed: Promise<void> | undefined
@@ -360,10 +380,23 @@ export class SessionManager {
           {
             emit: (body) => dispatch(() => {
               if (!owns() || !this.store.session(session.id)) return
-              if (body.kind === 'permission.request') save({ status: 'waiting' })
-              if (body.kind === 'permission.resolved' && current.status === 'waiting') save({ status: 'running' })
+              if (body.kind === 'permission.request') {
+                pending.add(body.requestId)
+                if (body.questions?.length) {
+                  lastAssistantText = ''
+                  for (const question of body.questions) nativeQuestions.add(question.question.trim())
+                }
+                if (current.status !== 'waiting') save({ status: 'waiting' })
+              }
+              if (body.kind === 'permission.resolved' && pending.delete(body.requestId) && !pending.size && current.status === 'waiting') {
+                save({ status: 'running' })
+              }
               if (body.kind === 'tool.result') this.hooks.filesChanged(project.id)
-              if (body.kind === 'tool.call') calls.set(body.callId, body)
+              if (body.kind === 'tool.call') {
+                calls.set(body.callId, body)
+                if (!body.parentCallId) lastAssistantText = ''
+              }
+              if (body.kind === 'assistant.text' && !body.parentCallId && body.text.trim()) lastAssistantText = body.text
               if (body.kind === 'notice' && resumeId && RESUME_FAILED.test(body.text)) resumeFailed = true
               if (body.kind === 'turn.completed') {
                 trackCapture(this.capture(session.id, project, 'scan', { origin: 'turn', sessionId: session.id, turnSeq }))
@@ -416,13 +449,31 @@ export class SessionManager {
       if (cancelled) turn.interrupt()
       const finished = (): void => {
         if (!owns()) { release(); return }
+        if (this.store.session(session.id)) {
+          for (const requestId of pending) this.emit(session.id, { kind: 'permission.resolved', requestId, allow: false })
+        }
         if (current.status === 'running' || current.status === 'waiting') save({ status: 'idle' })
         release()
         this.hooks.filesChanged(project.id)
         // After an interrupt or failure the queue waits for you; otherwise the next message starts.
-        const next = this.store.session(session.id)?.queue?.[0]
-        if (next && continueQueue && !cancelled && !this.closing) {
+        const stored = this.store.session(session.id)
+        if (!stored || !continueQueue || cancelled || this.closing) return
+        const next = stored.queue?.[0]
+        if (next) {
           void this.sendQueued(session.id, next.id).catch((err) => console.warn('queued turn could not start', err))
+          return
+        }
+        const question = textQuestion(lastAssistantText)
+        if (stored.agent === session.agent && question && !nativeQuestions.has(question)) {
+          this.emit(session.id, {
+            kind: 'permission.request',
+            requestId: MESSAGE_QUESTION_PREFIX + randomUUID(),
+            toolName: 'question',
+            title: question,
+            input: null,
+            questions: [{ id: 'reply', question, options: [], multiline: true }],
+            questionTransport: 'message'
+          })
         }
       }
       // Register both outcomes without creating an unhandled rejected finally() promise.
@@ -452,8 +503,19 @@ export class SessionManager {
     this.turns.get(sessionId)?.interrupt()
   }
 
-  respondPermission(sessionId: string, requestId: string, allow: boolean, always?: boolean, answers?: Record<string, string[]>): void {
-    this.turns.get(sessionId)?.respondPermission(requestId, allow, always, answers)
+  async respondPermission(sessionId: string, requestId: string, allow: boolean, always?: boolean, answers?: Record<string, string[]>): Promise<void> {
+    const turn = this.turns.get(sessionId)
+    if (!requestId.startsWith(MESSAGE_QUESTION_PREFIX)) {
+      turn?.respondPermission(requestId, allow, always, answers)
+      return
+    }
+    if (turn || !this.store.session(sessionId) || this.pendingMessageQuestion(sessionId)?.requestId !== requestId) return
+    if (!allow) {
+      this.emit(sessionId, { kind: 'permission.resolved', requestId, allow: false })
+      return
+    }
+    const text = answers?.reply?.[0]?.trim()
+    if (text) await this.admit({ sessionId, text, attachments: [] }, undefined, requestId)
   }
 
   async shutdown(): Promise<void> {

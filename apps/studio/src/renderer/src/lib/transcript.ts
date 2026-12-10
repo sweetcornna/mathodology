@@ -22,6 +22,7 @@ export interface PermissionItem {
   input: unknown
   /** The agent asks the user to answer rather than to approve. */
   questions?: AgentQuestion[]
+  questionTransport?: 'message'
   resolved?: { allow: boolean; always?: boolean; answers?: Record<string, string[]> }
 }
 
@@ -128,6 +129,7 @@ export function buildTranscript(events: SessionEvent[]): Transcript {
   let turnTools: ToolNode[] = []
   let turnArtifacts = new Map<string, GeneratedFile>()
   let runningTool: ToolNode | undefined
+  let messageQuestion: PermissionItem | undefined
 
   const lastGroup = (): Extract<Item, { type: 'tools' }> | null => {
     const last = items[items.length - 1]
@@ -137,6 +139,7 @@ export function buildTranscript(events: SessionEvent[]): Transcript {
   for (const e of events) {
     switch (e.kind) {
       case 'user.message':
+        messageQuestion = undefined
         items.push({ type: 'user', key: `u${e.seq}`, text: e.text, attachments: e.attachments, ts: e.ts })
         break
       case 'assistant.text':
@@ -188,12 +191,24 @@ export function buildTranscript(events: SessionEvent[]): Transcript {
         todos = e.items
         break
       case 'permission.request': {
-        const perm: PermissionItem = { requestId: e.requestId, toolName: e.toolName, title: e.title, input: e.input, questions: e.questions }
-        perms.set(e.requestId, perm)
-        items.push({ type: 'permission', key: `p${e.seq}`, perm })
+        const perm: PermissionItem = {
+          requestId: e.requestId,
+          toolName: e.toolName,
+          title: e.title,
+          input: e.input,
+          questions: e.questions,
+          questionTransport: e.questionTransport
+        }
+        // Chat questions are already shown as assistant text. The dock adds a reply field.
+        if (perm.questionTransport === 'message') messageQuestion = perm
+        else {
+          perms.set(e.requestId, perm)
+          items.push({ type: 'permission', key: `p${e.seq}`, perm })
+        }
         break
       }
       case 'permission.resolved': {
+        if (messageQuestion?.requestId === e.requestId) messageQuestion = undefined
         const perm = perms.get(e.requestId)
         if (perm) perm.resolved = { allow: e.allow, always: e.always, answers: e.answers }
         break
@@ -231,6 +246,7 @@ export function buildTranscript(events: SessionEvent[]): Transcript {
     }
   }
   const pending = [...perms.values()].filter((p) => !p.resolved)
+  if (messageQuestion) pending.push(messageQuestion)
   return { items, todos, pending, runningTool }
 }
 
@@ -251,7 +267,8 @@ function recordStrArrEq(a?: Record<string, string[]>, b?: Record<string, string[
 
 function permEqual(a: PermissionItem, b: PermissionItem): boolean {
   if (a === b) return true
-  if (a.requestId !== b.requestId || a.toolName !== b.toolName || a.title !== b.title || a.input !== b.input) return false
+  if (a.requestId !== b.requestId || a.toolName !== b.toolName || a.title !== b.title || a.input !== b.input ||
+      a.questions !== b.questions || a.questionTransport !== b.questionTransport) return false
   if (a.resolved === b.resolved) return true
   if (!a.resolved || !b.resolved) return false
   return (

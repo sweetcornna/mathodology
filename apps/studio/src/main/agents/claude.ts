@@ -123,6 +123,11 @@ export class ClaudeStreamParser {
         return this.result(msg)
       case 'control_request':
         return this.controlRequest(msg)
+      case 'control_cancel_request': {
+        const requestId = String(msg.request_id ?? '')
+        if (this.pending.delete(requestId)) this.sink.emit({ kind: 'permission.resolved', requestId, allow: false })
+        return
+      }
       default:
         return
     }
@@ -279,7 +284,7 @@ export class ClaudeStreamParser {
     const requestId = String(msg.request_id ?? '')
     if (request.subtype !== 'can_use_tool' || !requestId) return
     const toolName = String(request.tool_name ?? 'tool')
-    const questions = toolName === 'AskUserQuestion' ? claudeQuestions(request.input) : undefined
+    const questions = /^(?:AskUserQuestion|ask_user_question)$/i.test(toolName) ? claudeQuestions(request.input) : undefined
     this.pending.set(requestId, { requestId, input: request.input, suggestions: request.permission_suggestions, questions })
     this.sink.emit({
       kind: 'permission.request',

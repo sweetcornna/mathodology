@@ -126,7 +126,7 @@ export interface FileChange {
   diff?: string
 }
 
-/** A question an agent puts to the user (Claude's AskUserQuestion, Codex's request_user_input). */
+/** The transcript placeholder for a secret answer. */
 export const REDACTED_ANSWER = '[redacted]'
 
 export interface AgentQuestion {
@@ -134,11 +134,17 @@ export interface AgentQuestion {
   question: string
   /** A short label for the question, such as "Contest". */
   header?: string
-  options: { label: string; description?: string }[]
+  details?: string
+  options: { label: string; description?: string; value?: string }[]
   multiSelect?: boolean
   /** A typed answer is accepted besides the options (always, when there are none). */
   allowOther?: boolean
   secret?: boolean
+  multiline?: boolean
+  placeholder?: string
+  /** When omitted, the user must answer the question. */
+  required?: boolean
+  defaultAnswers?: string[]
 }
 
 /** Normalized, persisted event. Streaming deltas use `assistant.delta` and are not persisted. */
@@ -171,6 +177,8 @@ export type SessionEventBody =
       input: unknown
       /** Set when the agent asks the user to choose or type an answer instead of approving a tool. */
       questions?: AgentQuestion[]
+      /** A follow-up to an ended turn is answered with a new chat message. */
+      questionTransport?: 'message'
     }
   | {
       kind: 'permission.resolved'

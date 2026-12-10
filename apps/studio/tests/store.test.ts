@@ -64,6 +64,24 @@ describe('recovering interrupted event logs', () => {
     expect(recovered.session('s1')?.status).toBe('idle')
   })
 
+  it('keeps a plain-text follow-up replyable after restart', () => {
+    const { dir, store } = savedSession()
+    const question = 'Which dataset should I use?'
+    store.record('s1', { kind: 'user.message', text: 'Help choose data', attachments: [] })
+    store.record('s1', { kind: 'assistant.text', blockId: 'question', text: question })
+    store.record('s1', { kind: 'turn.completed', ok: true })
+    const request = store.record('s1', {
+      kind: 'permission.request', requestId: 'message-question-1', toolName: 'question', title: question, input: null,
+      questions: [{ id: 'reply', question, options: [] }], questionTransport: 'message'
+    })
+    store.flush()
+    const reopened = new Store(dir)
+    const events = reopened.events('s1')
+    expect(events.at(-1)).toEqual(request)
+    expect(buildTranscript(events).pending).toMatchObject([{ requestId: 'message-question-1', questionTransport: 'message' }])
+    expect(reopened.session('s1')?.status).toBe('idle')
+  })
+
   it('dismisses obsolete approval cards without adding another completion to finished history', () => {
     const { dir, store } = savedSession()
     store.record('s1', { kind: 'user.message', text: 'start', attachments: [] })

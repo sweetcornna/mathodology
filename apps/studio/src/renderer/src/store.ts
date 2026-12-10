@@ -740,6 +740,7 @@ export const useStudio = create<StudioState>((set, get) => {
     respond(requestId, allow, always, answers) {
       const id = get().activeSessionId
       if (id) void api.call('sessions:respondPermission', id, requestId, allow, always, answers)
+        .catch((error) => get().showToast(formatIpcError(error), 'error'))
     },
 
     setDraft(patch) {

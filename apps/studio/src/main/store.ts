@@ -30,7 +30,7 @@ function updateRecovery(state: RecoveryState, event: SessionEvent): void {
   state.seq = Math.max(state.seq, event.seq)
   if (event.kind === 'user.message' || event.kind === 'session.started') state.openTurn = true
   if (event.kind === 'turn.completed') state.openTurn = false
-  if (event.kind === 'permission.request') state.pending.add(event.requestId)
+  if (event.kind === 'permission.request' && event.questionTransport !== 'message') state.pending.add(event.requestId)
   if (event.kind === 'permission.resolved') state.pending.delete(event.requestId)
 }
 

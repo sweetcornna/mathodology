@@ -1,4 +1,4 @@
-import type { ModelInfo, PermissionMode, TodoItem } from '@shared/types'
+import { REDACTED_ANSWER, type AgentQuestion, type ModelInfo, type PermissionMode, type TodoItem } from '@shared/types'
 import {
   askCli,
   classifyTool,
@@ -14,6 +14,7 @@ import {
   type TurnRequest,
   type TurnSink
 } from './base'
+import { parsePiForm, type PiForm } from './pi-form'
 
 type Json = Record<string, unknown>
 
@@ -23,12 +24,40 @@ const STATE_ID = 'studio-state'
 interface PendingDialog {
   method: string
   options: string[]
-  /** The dialog is a question for the user, not an approval. */
-  question?: boolean
+  questions?: AgentQuestion[]
+  form?: PiForm
+  deadline?: ReturnType<typeof setTimeout>
 }
 
-const APPROVE = /^(approve|allow|yes|accept)/i
+const APPROVE = /^(approve|allow|yes|accept)\b/i
 const DENY = /^(deny|block|reject|decline|no)\b/i
+const CONFIRM_OPTIONS = ['Yes', 'No']
+
+function askQuestions(value: unknown): AgentQuestion[] {
+  if (!Array.isArray(value)) return []
+  const ids = new Set<string>()
+  const questions: AgentQuestion[] = []
+  for (const q of value) {
+    if (!q || typeof q.id !== 'string' || !q.id || ['__proto__', 'constructor', 'prototype'].includes(q.id) || ids.has(q.id) || typeof q.question !== 'string' || !q.question.trim()) return []
+    ids.add(q.id)
+    const labels = new Set<string>()
+    const options: AgentQuestion['options'] = []
+    if (Array.isArray(q.options)) {
+      for (const opt of q.options) {
+        if (typeof opt?.label !== 'string' || !opt.label.trim() || labels.has(opt.label)) continue
+        labels.add(opt.label)
+        options.push({ label: opt.label, description: typeof opt.description === 'string' ? opt.description : undefined })
+      }
+    }
+    const recommended = Number.isInteger(q.recommended) ? q.options?.[q.recommended]?.label : undefined
+    questions.push({
+      id: q.id, question: q.question, header: typeof q.header === 'string' ? q.header : undefined, options,
+      multiSelect: q.multi === true, allowOther: true, required: q.multi !== true,
+      defaultAnswers: labels.has(recommended) ? [recommended] : undefined
+    })
+  }
+  return questions
+}
 
 function contentText(content: unknown): string {
   if (typeof content === 'string') return content
@@ -61,6 +90,7 @@ export class PiRpcParser {
   private turnId = Math.random().toString(36).slice(2, 10)
   /** Tool calls started and not yet finished, by id, for linking approval dialogs to their call. */
   private running = new Map<string, { name: string; args: unknown }>()
+  private concealedToolResults = new Set<string>()
   private usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, costUsd: 0 }
   private tokens = 0
   /** Replies to dialogs Studio cannot show; the adapter writes them to stdin. */
@@ -191,7 +221,8 @@ export class PiRpcParser {
       name,
       toolKind: classifyTool(name),
       title: toolTitle(name, args) || String(msg.intent ?? ''),
-      input: args
+      // The corresponding form request provides the question fields, with password defaults omitted.
+      input: this.agent === 'omp' && name === 'ask' ? {} : args
     })
     const todos = ((args ?? {}) as Json).todos
     if (classifyTool(name) === 'todo' && Array.isArray(todos)) {
@@ -211,7 +242,8 @@ export class PiRpcParser {
     const callId = String(msg.toolCallId ?? '')
     this.running.delete(callId)
     const result = (msg.result ?? {}) as Json
-    this.sink.emit({ kind: 'tool.result', callId, output: contentText(result.content ?? result), isError: Boolean(msg.isError) })
+    const output = this.concealedToolResults.delete(callId) ? REDACTED_ANSWER : contentText(result.content ?? result)
+    this.sink.emit({ kind: 'tool.result', callId, output, isError: Boolean(msg.isError) })
   }
 
   private dialog(msg: Json): void {
@@ -222,47 +254,59 @@ export class PiRpcParser {
       this.sink.emit({ kind: 'notice', level, text: String(msg.message ?? '') })
       return
     }
-    if (method === 'editor') {
-      // A multi-line editor has no place in a card; the agent goes on as if dismissed.
-      this.autoReply({ type: 'extension_ui_response', id, cancelled: true })
+    if (method === 'cancel') {
+      this.dismiss(String(msg.targetId ?? ''))
       return
     }
-    if (method !== 'select' && method !== 'confirm' && method !== 'input') return
-    const title = String(msg.title ?? '')
-    const options = Array.isArray(msg.options) ? msg.options.map(String) : []
-    // oh-my-pi asks "Allow tool: bash\nCommand: …" right after the call starts.
-    const tool = /^Allow tool:\s*(\S+)/i.exec(title)?.[1]
-    // A select whose options are not approve/deny, or a text input, is a question.
-    if (method === 'input' || (method === 'select' && !tool && !options.some((o) => APPROVE.test(o) || DENY.test(o)))) {
-      const question = title || String(msg.message ?? '')
-      this.pending.set(id, { method, options, question: true })
+    if (!id || this.pending.has(id)) return
+    if (!['select', 'confirm', 'input', 'editor', 'ask', 'form'].includes(method)) return
+    const title = typeof msg.title === 'string' ? msg.title : ''
+    const message = typeof msg.message === 'string' ? msg.message : undefined
+    const options = Array.isArray(msg.options) ? msg.options.filter((opt): opt is string => typeof opt === 'string' && !!opt.trim()) : []
+    // Only the documented oh-my-pi tool prompt is an approval. A regular yes/no dialog still asks a question.
+    const tool = this.agent === 'omp' && (method === 'select' || method === 'confirm') ? /^Allow tool:\s*(\S+)/i.exec(title)?.[1] : undefined
+    const call = tool ? [...this.running.entries()].reverse().find(([, running]) => running.name === tool) : undefined
+    const deadline = this.agent === 'pi' && typeof msg.timeout === 'number' && msg.timeout > 0 && msg.timeout <= 2_147_483_647
+      ? setTimeout(() => this.dismiss(id), msg.timeout).unref() : undefined
+    if (tool) {
+      this.pending.set(id, { method, options, deadline })
       this.sink.emit({
-        kind: 'permission.request',
-        requestId: id,
-        toolName: 'question',
-        title: question,
-        input: { question: title, message: msg.message, options },
-        questions: [
-          {
-            id: '0',
-            question,
-            header: title && msg.message ? String(msg.message) : undefined,
-            options: options.map((label) => ({ label })),
-            allowOther: method === 'input'
-          }
-        ]
+        kind: 'permission.request', requestId: id, callId: call?.[0], toolName: tool,
+        title: call ? toolTitle(call[1].name, call[1].args) || title : [title, message].filter(Boolean).join('\n'),
+        input: call?.[1].args ?? { question: title, message, options }
       })
       return
     }
-    const call = [...this.running.entries()].reverse().find(([, c]) => !tool || c.name === tool)
-    this.pending.set(id, { method, options })
+    const form = method === 'form' ? parsePiForm(msg.html) : undefined
+    const choices = method === 'confirm' ? CONFIRM_OPTIONS : options
+    const questionText = title || message
+    const optionDetails = Array.isArray(msg.optionDetails) ? msg.optionDetails : []
+    const questions: AgentQuestion[] = method === 'form' ? form?.questions ?? [] : method === 'ask' ? askQuestions(msg.questions) :
+      questionText && (method !== 'select' || choices.length) ? [{
+        id: '0', question: questionText, details: title ? message : undefined,
+        options: choices.map((label, index) => ({
+          label, description: typeof optionDetails[index]?.description === 'string' ? optionDetails[index].description : undefined
+        })),
+        allowOther: method === 'input' || method === 'editor',
+        multiline: method === 'editor',
+        required: method !== 'editor',
+        placeholder: typeof msg.placeholder === 'string' ? msg.placeholder : undefined,
+        secret: msg.secret === true,
+        defaultAnswers: msg.secret !== true && typeof msg.prefill === 'string' ? [msg.prefill] : undefined
+      }] : []
+    if (!questions.length) {
+      clearTimeout(deadline)
+      this.autoReply({ type: 'extension_ui_response', id, cancelled: true })
+      this.sink.emit({ kind: 'notice', level: 'warning', text: 'This agent question could not be displayed.' })
+      return
+    }
+    // oh-my-pi serializes ask forms in tool call order, even if their calls were scheduled together.
+    const questionCall = [...this.running.entries()].find(([, running]) => running.name === 'ask')
+    if (questionCall && questions.some((q) => q.secret)) this.concealedToolResults.add(questionCall[0])
+    this.pending.set(id, { method, options, questions, form, deadline })
     this.sink.emit({
-      kind: 'permission.request',
-      requestId: id,
-      callId: tool ? call?.[0] : undefined,
-      toolName: tool ?? call?.[1].name ?? 'dialog',
-      title: tool && call ? toolTitle(call[1].name, call[1].args) || title : [title, msg.message].filter(Boolean).join('\n'),
-      input: tool && call ? call[1].args : { question: title, message: msg.message, options }
+      kind: 'permission.request', requestId: id, callId: questionCall?.[0],
+      toolName: 'question', title: questions[0].question, input: {}, questions
     })
   }
 
@@ -270,20 +314,65 @@ export class PiRpcParser {
   reply(requestId: string, allow: boolean, always?: boolean, answers?: Record<string, string[]>): Json | null {
     const d = this.pending.get(requestId)
     if (!d) return null
+    const reply = this.dialogResponse(requestId, d, allow, always, answers)
+    if (d.questions && allow && reply.cancelled === true) throw new Error('Check the question values and try again.')
     this.pending.delete(requestId)
-    if (d.question) {
-      const value = allow ? cleanAnswers(answers)['0']?.[0] : undefined
-      return value === undefined ? { type: 'extension_ui_response', id: requestId, cancelled: true } : { type: 'extension_ui_response', id: requestId, value }
+    clearTimeout(d.deadline)
+    return reply
+  }
+
+  private dialogResponse(requestId: string, d: PendingDialog, allow: boolean, always?: boolean, answers?: Record<string, string[]>): Json {
+    const response = { type: 'extension_ui_response', id: requestId }
+    const cancelled = { ...response, cancelled: true }
+    if (d.questions) {
+      if (!allow) return cancelled
+      const given = cleanAnswers(answers)
+      if (d.form) {
+        const data = d.form.submit(given)
+        return data ? { ...response, data } : cancelled
+      }
+      if (d.method === 'ask') {
+        const rows = d.questions.map((question) => {
+          const values = given[question.id] ?? []
+          const selectedOptions = [...new Set(values.filter((value) => question.options.some((option) => option.label === value)))]
+          const custom = values.filter((value) => !question.options.some((option) => option.label === value))
+          if (custom.length > 1 || (!question.multiSelect && selectedOptions.length + custom.length !== 1)) return undefined
+          return { id: question.id, selectedOptions, ...(custom.length ? { customInput: custom[0] } : {}) }
+        })
+        return rows.every((row) => row !== undefined) ? { ...response, answers: rows } : cancelled
+      }
+      const values = given['0'] ?? []
+      if (d.method === 'editor' && !values.length) return { ...response, value: '' }
+      if (values.length !== 1) return cancelled
+      const value = values[0]
+      if (d.method === 'confirm') return CONFIRM_OPTIONS.includes(value) ? { ...response, confirmed: value === 'Yes' } : cancelled
+      if (d.method === 'select' && !d.options.includes(value)) return cancelled
+      return { ...response, value }
     }
-    if (d.method === 'confirm') return { type: 'extension_ui_response', id: requestId, confirmed: allow }
+    if (d.method === 'confirm') return { ...response, confirmed: allow }
     const find = (re: RegExp): string | undefined => d.options.find((o) => re.test(o))
-    const value = allow ? (always && find(/session|always/i)) || find(APPROVE) || d.options[0] : find(DENY)
-    return value === undefined ? { type: 'extension_ui_response', id: requestId, cancelled: true } : { type: 'extension_ui_response', id: requestId, value }
+    const value = allow
+      ? (always && d.options.find((option) => APPROVE.test(option) && /session|always/i.test(option))) || find(APPROVE)
+      : find(DENY)
+    return value === undefined ? cancelled : { ...response, value }
+  }
+
+  dismiss(requestId: string): void {
+    const dialog = this.pending.get(requestId)
+    if (!dialog) return
+    clearTimeout(dialog.deadline)
+    this.pending.delete(requestId)
+    this.sink.emit({ kind: 'permission.resolved', requestId, allow: false })
+  }
+
+  closeDialogs(): void {
+    for (const id of this.pending.keys()) this.dismiss(id)
   }
 
   private settle(aborted: boolean, failed = false): void {
     if (this.settled) return
     this.settled = true
+    this.closeDialogs()
     this.aborted = aborted
     if (failed) this.ok = false
     this.sink.emit({
@@ -406,12 +495,12 @@ function piAdapter(flavour: PiFlavour): AgentAdapter {
       }
       parser.autoReply = send
       send({ id: STATE_ID, type: 'get_state' })
+      if (id === 'omp') send({ id: 'studio-enable-ask-dialog', type: 'set_ask_dialog', enabled: true })
       send({ id: PROMPT_ID, type: 'prompt', message: req.prompt })
 
       let interrupted = false
       const done = exited.then(({ code, signal, stderr }) => {
-        for (const requestId of parser.pending.keys()) sink.emit({ kind: 'permission.resolved', requestId, allow: false })
-        parser.pending.clear()
+        parser.closeDialogs()
         if (parser.settled) return
         if (!interrupted) {
           const tail = stderrTail(stderr)
@@ -441,14 +530,18 @@ function piAdapter(flavour: PiFlavour): AgentAdapter {
           stop()
         },
         respondPermission(requestId, allow, always, answers) {
-          const question = parser.pending.get(requestId)?.question
+          const questions = parser.pending.get(requestId)?.questions
           const reply = parser.reply(requestId, allow, always, answers)
           if (!reply) return
           send(reply)
-          if (!question) sink.emit({ kind: 'permission.resolved', requestId, allow, always })
+          if (!questions) sink.emit({ kind: 'permission.resolved', requestId, allow, always })
           else {
-            const answered = typeof reply.value === 'string'
-            sink.emit({ kind: 'permission.resolved', requestId, allow: answered, ...(answered ? { answers: { '0': [String(reply.value)] } } : {}) })
+            const answered = reply.cancelled !== true
+            const given = cleanAnswers(answers)
+            const recorded = Object.fromEntries(questions.flatMap((q) =>
+              given[q.id]?.length ? [[q.id, q.secret ? [REDACTED_ANSWER] : given[q.id]]] : []
+            ))
+            sink.emit({ kind: 'permission.resolved', requestId, allow: answered, ...(answered ? { answers: recorded } : {}) })
           }
         },
         admitted,

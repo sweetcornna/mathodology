@@ -390,6 +390,12 @@ button {
 .field::placeholder {
   color: var(--text-3);
 }
+.field-answer-area {
+  height: auto;
+  max-height: 140px;
+  padding: 6px 10px;
+  resize: vertical;
+}
 select.field {
   appearance: none;
   padding-right: 28px;

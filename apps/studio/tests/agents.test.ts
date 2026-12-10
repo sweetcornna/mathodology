@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { SessionEventBody } from '@shared/types'
 import { AGENTS, agentSpec } from '../src/shared/agents'
 import { parseEnv } from '../src/shared/args'
@@ -210,22 +210,25 @@ describe('pi and oh-my-pi RPC', () => {
     expect(p.reply('d1', true)).toBeNull()
     p.line(JSON.stringify({ type: 'extension_ui_request', id: 'd2', method: 'select', title: 'Allow tool: write', options: ['Approve', 'Deny'] }))
     expect(p.reply('d2', false)).toEqual({ type: 'extension_ui_response', id: 'd2', value: 'Deny' })
-    p.line(JSON.stringify({ type: 'extension_ui_request', id: 'd3', method: 'confirm', title: 'Clear?' }))
-    expect(p.reply('d3', true)).toEqual({ type: 'extension_ui_response', id: 'd3', confirmed: true })
     // oh-my-pi ends a prompt with prompt_result, then session_settled.
     p.line(JSON.stringify({ type: 'prompt_result', id: 'studio-prompt', status: 'completed', sessionSettled: true }))
     expect(s.events.at(-1)).toMatchObject({ kind: 'turn.completed', ok: true })
   })
 
-  it('cancels editor dialogs it cannot show and ignores settle signals before the run', () => {
+  it('presents the multiline editor and keeps the text intact', () => {
     const s = sink()
     const p = new PiRpcParser(s, 'omp')
-    const sent: unknown[] = []
-    p.autoReply = (o) => sent.push(o)
     p.line(JSON.stringify({ type: 'session_settled' }))
     expect(p.settled).toBe(false)
-    p.line(JSON.stringify({ type: 'extension_ui_request', id: 'i1', method: 'editor', title: 'Notes' }))
-    expect(sent).toEqual([{ type: 'extension_ui_response', id: 'i1', cancelled: true }])
+    p.line(JSON.stringify({ type: 'extension_ui_request', id: 'i1', method: 'editor', title: 'Notes', prefill: 'Line 1\nLine 2' }))
+    expect(s.events.at(-1)).toMatchObject({
+      kind: 'permission.request', questions: [{ question: 'Notes', options: [], multiline: true, defaultAnswers: ['Line 1\nLine 2'] }]
+    })
+    expect(p.reply('i1', true, false, { '0': ['  first line\nsecond line\n'] })).toEqual({
+      type: 'extension_ui_response', id: 'i1', value: '  first line\nsecond line\n'
+    })
+    p.line(JSON.stringify({ type: 'extension_ui_request', id: 'i2', method: 'editor', title: 'Notes', prefill: 'Old draft' }))
+    expect(p.reply('i2', true, false, {})).toEqual({ type: 'extension_ui_response', id: 'i2', value: '' })
   })
 
   it('shows choice and text dialogs as questions and answers them', () => {
@@ -241,6 +244,110 @@ describe('pi and oh-my-pi RPC', () => {
     p.line(JSON.stringify({ type: 'extension_ui_request', id: 'q2', method: 'input', title: 'Team number?' }))
     expect(s.events.at(-1)).toMatchObject({ questions: [{ question: 'Team number?', options: [], allowOther: true }] })
     expect(p.reply('q2', false)).toEqual({ type: 'extension_ui_response', id: 'q2', cancelled: true })
+  })
+
+  it('distinguishes yes/no questions from tool approvals and uses the native confirm boolean', () => {
+    const s = sink()
+    const p = new PiRpcParser(s, 'omp')
+    p.line(JSON.stringify({ type: 'extension_ui_request', id: 'y1', method: 'select', title: 'Run the example?', options: ['Yes', 'No'] }))
+    expect(s.events.at(-1)).toMatchObject({ toolName: 'question', questions: [{ options: [{ label: 'Yes' }, { label: 'No' }] }] })
+    expect(() => p.reply('y1', true, false, { '0': ['Unknown'] })).toThrow('Check the question values')
+    expect(p.reply('y1', true, false, { '0': ['Yes'] })).toEqual({ type: 'extension_ui_response', id: 'y1', value: 'Yes' })
+    p.line(JSON.stringify({ type: 'extension_ui_request', id: 'y2', method: 'confirm', title: 'Clear the list?', message: 'This discards the draft.' }))
+    expect(s.events.at(-1)).toMatchObject({
+      toolName: 'question', questions: [{ question: 'Clear the list?', details: 'This discards the draft.', options: [{ label: 'Yes' }, { label: 'No' }] }]
+    })
+    expect(p.reply('y2', true, false, { '0': ['No'] })).toEqual({ type: 'extension_ui_response', id: 'y2', confirmed: false })
+  })
+
+  it('returns multi-question extension answers with exact labels and separate custom input', () => {
+    const s = sink()
+    const p = new PiRpcParser(s, 'omp')
+    p.line(JSON.stringify({
+      type: 'extension_ui_request', id: 'ask', method: 'ask',
+      questions: [
+        { id: 'db', question: 'Database?', options: [{ label: 'SQLite', description: 'Local' }], recommended: 0 },
+        { id: 'features', question: 'Features?', options: [{ label: 'CI' }, { label: 'Auth' }], multi: true }
+      ]
+    }))
+    expect(s.events.at(-1)).toMatchObject({
+      questions: [
+        { id: 'db', defaultAnswers: ['SQLite'], options: [{ label: 'SQLite', description: 'Local' }], allowOther: true },
+        { id: 'features', multiSelect: true, allowOther: true }
+      ]
+    })
+    expect(p.reply('ask', true, false, { db: ['DuckDB'], features: ['CI', 'Auth', 'Metrics'] })).toEqual({
+      type: 'extension_ui_response', id: 'ask', answers: [
+        { id: 'db', selectedOptions: [], customInput: 'DuckDB' },
+        { id: 'features', selectedOptions: ['CI', 'Auth'], customInput: 'Metrics' }
+      ]
+    })
+  })
+
+  it('renders inert oh-my-pi form fields and submits primitive values rather than labels', () => {
+    const s = sink()
+    const p = new PiRpcParser(s, 'omp')
+    const html = [
+      '<form><p>Sessions live in memory.</p><fieldset><legend>Session store</legend>',
+      '<label><input type="radio" name="store" value="sqlite" checked> SQLite &amp; files</label>',
+      '<label><input type="radio" name="store" value="redis"> Redis</label></fieldset>',
+      '<label>Days <input type="number" name="days" min="1" value="2"></label>',
+      '<label>Notes <textarea name="notes">Draft</textarea></label>',
+      '<script>unsafe()</script><label>API password <input type="password" name="secret" value="local-demo-value"></label></form>'
+    ].join('')
+    p.line(JSON.stringify({ type: 'tool_execution_start', toolName: 'ask', toolCallId: 'call', args: { html } }))
+    p.line(JSON.stringify({ type: 'extension_ui_request', id: 'form', method: 'form', html }))
+    expect(s.events.at(-1)).toMatchObject({
+      callId: 'call', questions: [
+        { question: 'Session store', options: [{ label: 'SQLite & files' }, { label: 'Redis' }], defaultAnswers: ['SQLite & files'] },
+        { id: 'days', question: 'Days', defaultAnswers: ['2'] },
+        { id: 'notes', multiline: true, defaultAnswers: ['Draft'] },
+        { id: 'secret', secret: true }
+      ]
+    })
+    expect(JSON.stringify(s.events)).not.toMatch(/unsafe|local-demo-value/)
+    expect(p.reply('form', true, false, { store: ['SQLite & files'], days: ['3'], notes: ['First\nSecond'], secret: ['demo'] })).toEqual({
+      type: 'extension_ui_response', id: 'form', data: { store: 'sqlite', days: 3, notes: 'First\nSecond', secret: 'demo' }
+    })
+    p.line(JSON.stringify({ type: 'tool_execution_end', toolName: 'ask', toolCallId: 'call', result: { content: 'demo' } }))
+    expect(s.events.at(-1)).toMatchObject({ kind: 'tool.result', output: '[redacted]' })
+  })
+
+  it('sends boolean form choices, retries invalid answers and cancels unsupported forms', () => {
+    const s = sink()
+    const p = new PiRpcParser(s, 'omp')
+    const sent: unknown[] = []
+    p.autoReply = (message) => sent.push(message)
+    p.line(JSON.stringify({ type: 'extension_ui_request', id: 'bool', method: 'form', html: '<form><booldeck yes="Fix" no="Ignore"><card name="issue"><p>Fix it?</p></card></booldeck></form>' }))
+    expect(p.reply('bool', true, false, { issue: ['Ignore'] })).toEqual({ type: 'extension_ui_response', id: 'bool', data: { issue: false } })
+    p.line(JSON.stringify({ type: 'extension_ui_request', id: 'invalid', method: 'form', html: '<form><label>Days <input type="number" min="1" name="days"></label></form>' }))
+    expect(() => p.reply('invalid', true, false, { days: ['-2'] })).toThrow('Check the question values')
+    expect(p.reply('invalid', true, false, { days: ['2'] })).toEqual({ type: 'extension_ui_response', id: 'invalid', data: { days: 2 } })
+    p.line(JSON.stringify({ type: 'extension_ui_request', id: 'unsupported', method: 'form', html: '<form><label>Name <input name="name" pattern="[a-z]+"></label></form>' }))
+    expect(sent).toEqual([{ type: 'extension_ui_response', id: 'unsupported', cancelled: true }])
+    expect(p.pending.size).toBe(0)
+  })
+
+  it('closes stale questions on native cancel, turn end and a Pi dialog timeout', () => {
+    const s = sink()
+    const omp = new PiRpcParser(s, 'omp')
+    omp.line(JSON.stringify({ type: 'extension_ui_request', id: 'q1', method: 'input', title: 'Team?' }))
+    omp.line(JSON.stringify({ type: 'extension_ui_request', id: 'cancel', method: 'cancel', targetId: 'q1' }))
+    expect(s.events.at(-1)).toEqual({ kind: 'permission.resolved', requestId: 'q1', allow: false })
+    expect(omp.reply('q1', true, false, { '0': ['Team A'] })).toBeNull()
+    omp.line(JSON.stringify({ type: 'extension_ui_request', id: 'q2', method: 'input', title: 'Team?' }))
+    omp.line(JSON.stringify({ type: 'prompt_result', id: 'studio-prompt', status: 'completed' }))
+    expect(s.events.at(-2)).toEqual({ kind: 'permission.resolved', requestId: 'q2', allow: false })
+    vi.useFakeTimers()
+    try {
+      const pi = new PiRpcParser(s, 'pi')
+      pi.line(JSON.stringify({ type: 'extension_ui_request', id: 'q3', method: 'input', title: 'Team?', timeout: 50 }))
+      vi.advanceTimersByTime(50)
+      expect(s.events.at(-1)).toEqual({ kind: 'permission.resolved', requestId: 'q3', allow: false })
+      expect(pi.pending.size).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('reads models with their thinking levels', () => {

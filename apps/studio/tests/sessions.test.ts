@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Project, Settings } from '@shared/types'
 import type { AgentAdapter, TurnRequest, TurnSink } from '../src/main/agents/base'
+import { textQuestion } from '../src/main/agents/text-question'
 import { ArtifactStore } from '../src/main/artifacts'
 import { ADAPTERS, SessionManager } from '../src/main/sessions'
 import { Store } from '../src/main/store'
@@ -71,6 +72,83 @@ function setup() {
   const session = manager.create({ projectId: 'p1', agent: 'claude', permissionMode: 'ask' })
   return { data, project, store, manager, session, changed }
 }
+
+describe('agent questions in a session', () => {
+  function questionAgent() {
+    const prompts: string[] = []
+    const turns: { sink: TurnSink; end(): void; respond: ReturnType<typeof vi.fn> }[] = []
+    ADAPTERS.claude = {
+      ...ADAPTERS.claude,
+      start(req, sink) {
+        prompts.push(req.prompt)
+        let end!: () => void
+        const done = new Promise<void>((resolve) => { end = resolve })
+        const respond = vi.fn()
+        turns.push({ sink, end, respond })
+        return { done, interrupt() {}, respondPermission: respond }
+      }
+    }
+    return { prompts, turns }
+  }
+
+  it.each([
+    ['I can prepare either format.\n\n**Which contest should I use?**', 'Which contest should I use?'],
+    ['我可以用两种格式。你更希望用哪种？', '你更希望用哪种？'],
+    ['> Would you prefer MCM?', undefined],
+    ['```md\nWhich contest should I use?\n```', undefined],
+    ['Which contest should I use?\n\nHere is a worked example.', undefined],
+    ['What is a Pareto optimum?', undefined]
+  ])('detects a direct final follow-up in %j', (text, expected) => {
+    expect(textQuestion(text)).toBe(expected)
+  })
+
+  it('replies to a completed plain-text question as a new turn in the same session', async () => {
+    const { prompts, turns } = questionAgent()
+    const { store, manager, session } = setup()
+    await manager.send({ sessionId: session.id, text: 'Help with my paper', attachments: [] })
+    const question = 'Which contest should I use?'
+    turns[0].sink.emit({ kind: 'assistant.text', blockId: 'q', text: question })
+    expect(store.events(session.id).some((e) => e.kind === 'permission.request')).toBe(false)
+    turns[0].sink.emit({ kind: 'turn.completed', ok: true })
+    turns[0].end()
+    await vi.waitFor(() => expect(store.events(session.id).at(-1)).toMatchObject({
+      kind: 'permission.request', questionTransport: 'message', questions: [{ id: 'reply', question }]
+    }))
+    const request = store.events(session.id).at(-1)
+    if (request?.kind !== 'permission.request') throw new Error('Missing question')
+    expect(store.session(session.id)?.status).toBe('idle')
+    await manager.respondPermission(session.id, request.requestId, true, false, { reply: ['MCM'] })
+    await manager.respondPermission(session.id, request.requestId, true, false, { reply: ['Duplicate'] })
+    expect(prompts).toEqual(['Help with my paper', 'MCM'])
+    expect(turns[0].respond).not.toHaveBeenCalled()
+    expect(store.events(session.id)).toContainEqual(expect.objectContaining({ kind: 'user.message', text: 'MCM' }))
+    turns[1].sink.emit({ kind: 'turn.completed', ok: true })
+    turns[1].end()
+    await vi.waitFor(() => expect(manager.isRunning(session.id)).toBe(false))
+    store.flush()
+  })
+
+  it('keeps a native request in its turn and does not recreate its text as a follow-up', async () => {
+    const { prompts, turns } = questionAgent()
+    const { store, manager, session } = setup()
+    await manager.send({ sessionId: session.id, text: 'Help with my paper', attachments: [] })
+    const question = 'Which contest should I use?'
+    const turn = turns[0]
+    turn.sink.emit({ kind: 'permission.request', requestId: 'native', toolName: 'question', title: question, input: null,
+      questions: [{ id: 'contest', question, options: [{ label: 'MCM' }] }] })
+    expect(store.session(session.id)?.status).toBe('waiting')
+    await manager.respondPermission(session.id, 'native', true, undefined, { contest: ['MCM'] })
+    expect(turn.respond).toHaveBeenCalledWith('native', true, undefined, { contest: ['MCM'] })
+    turn.sink.emit({ kind: 'permission.resolved', requestId: 'native', allow: true })
+    turn.sink.emit({ kind: 'assistant.text', blockId: 'q', text: question })
+    turn.sink.emit({ kind: 'turn.completed', ok: true })
+    turn.end()
+    await vi.waitFor(() => expect(manager.isRunning(session.id)).toBe(false))
+    expect(prompts).toHaveLength(1)
+    expect(store.events(session.id).filter((e) => e.kind === 'permission.request')).toHaveLength(1)
+    store.flush()
+  })
+})
 
 describe('deleting while a turn winds down', () => {
   it('does not bring a deleted session back', async () => {

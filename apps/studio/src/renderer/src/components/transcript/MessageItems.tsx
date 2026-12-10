@@ -83,20 +83,26 @@ function ResolvedPermission({ item }: { item: Extract<Item, { type: 'permission'
     const answers = item.perm.resolved.answers ?? {}
     return (
       <div className="flex flex-col gap-0.5 text-[0.929rem] text-fg-3">
-        {questions.map((q, i) => (
-          <div key={q.id} className="flex items-start gap-1.5">
-            <MessageCircleQuestion size={14} className={`mt-[3px] shrink-0 ${i ? 'invisible' : ''}`} />
-            <span className="selectable min-w-0">
-              {q.question}
-              {' · '}
-              {answers[q.id]?.length ? (
-                <span className="text-fg-2">{q.secret ? '••••' : answers[q.id].join(', ')}</span>
-              ) : (
-                Object.keys(answers).length ? '—' : t('ask.skipped')
-              )}
-            </span>
-          </div>
-        ))}
+        {questions.map((q, i) => {
+          const values = answers[q.id]
+          const display = Array.isArray(values) && values.length
+            ? values.map((value) => q.options.find((option) => (option.value ?? option.label) === value)?.label ?? value)
+            : undefined
+          return (
+            <div key={q.id} className="flex items-start gap-1.5">
+              <MessageCircleQuestion size={14} className={`mt-[3px] shrink-0 ${i ? 'invisible' : ''}`} />
+              <span className="selectable min-w-0">
+                {q.question}
+                {' · '}
+                {display ? (
+                  <span className="whitespace-pre-wrap text-fg-2 [overflow-wrap:anywhere]">{q.secret ? '••••' : display.join(', ')}</span>
+                ) : (
+                  allow ? '—' : t('ask.skipped')
+                )}
+              </span>
+            </div>
+          )
+        })}
       </div>
     )
   }

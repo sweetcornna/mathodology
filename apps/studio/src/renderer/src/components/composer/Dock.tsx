@@ -13,17 +13,18 @@ export function Dock({ onFocusedEdit }: { onFocusedEdit: () => void }) {
     return st === 'running' || st === 'waiting'
   })
   const { todos, pending } = useTranscript(sessionId)
+  const request = pending.find((item) => item.questionTransport !== 'message') ?? pending[0]
   const showTodos = todos.length > 0 && (running || todos.some((x) => x.status !== 'completed'))
-  if (!pending.length && !showTodos && !queue?.length) return null
+  if (!request && !showTodos && !queue?.length) return null
   return (
     <div className="mb-2 flex flex-col gap-2">
       {showTodos && <TaskCard todos={todos} running={running} />}
       {sessionId && queue && queue.length > 0 && <QueueCard sessionId={sessionId} queue={queue} running={running} onFocusedEdit={onFocusedEdit} />}
-      {pending.length > 0 &&
-        (pending[0].questions?.length ? (
-          <QuestionCard key={pending[0].requestId} perm={pending[0]} more={pending.length - 1} />
+      {request &&
+        (request.questions?.length ? (
+          <QuestionCard key={JSON.stringify([sessionId, request.requestId])} perm={request} more={pending.length - 1} />
         ) : (
-          <ApprovalCard key={pending[0].requestId} perm={pending[0]} more={pending.length - 1} />
+          <ApprovalCard key={JSON.stringify([sessionId, request.requestId])} perm={request} more={pending.length - 1} />
         ))}
     </div>
   )

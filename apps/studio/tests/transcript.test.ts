@@ -19,6 +19,63 @@ function nodes(transcript: ReturnType<typeof buildTranscript>): ToolNode[] {
   return transcript.items.flatMap((item) => item.type === 'tools' ? item.tools : [])
 }
 
+describe('question cards in the transcript projection', () => {
+  it('keeps a chat question available in the dock without duplicating assistant text in history', () => {
+    const question = 'Which dataset should I use?'
+    const base = events(
+      { kind: 'assistant.text', blockId: 'answer', text: question },
+      { kind: 'turn.completed', ok: true },
+      {
+        kind: 'permission.request',
+        requestId: 'ask-1',
+        toolName: 'question',
+        title: question,
+        input: null,
+        questions: [{ id: 'question', question, options: [] }],
+        questionTransport: 'message'
+      }
+    )
+    const transcript = buildTranscript(base)
+    expect(transcript.items.map((item) => item.type)).toEqual(['text', 'turn'])
+    expect(transcript.pending).toMatchObject([{ requestId: 'ask-1', questionTransport: 'message' }])
+
+    const answered = buildTranscript([
+      ...base,
+      ...events(
+        { kind: 'permission.resolved', requestId: 'ask-1', allow: true, answers: { question: ['Dataset B'] } },
+        { kind: 'user.message', text: 'Dataset B', attachments: [] }
+      ).map((event) => ({ ...event, seq: base.length + event.seq }))
+    ])
+    expect(answered.pending).toEqual([])
+    expect(answered.items.map((item) => item.type)).toEqual(['text', 'turn', 'user'])
+
+    const composerReply = buildTranscript([
+      ...base,
+      { ...events({ kind: 'user.message', text: 'I will use Dataset B', attachments: [] })[0], seq: base.length + 1 }
+    ])
+    expect(composerReply.pending).toEqual([])
+  })
+
+  it('keeps a native question and its choices in the transcript after it is answered', () => {
+    const options = [{ label: 'Dataset A', value: 'dataset-a' }]
+    const transcript = buildTranscript(events(
+      {
+        kind: 'permission.request',
+        requestId: 'native-1',
+        toolName: 'request_user_input',
+        title: 'Select a dataset',
+        input: null,
+        questions: [{ id: 'dataset', question: 'Select a dataset', options }]
+      },
+      { kind: 'permission.resolved', requestId: 'native-1', allow: true, answers: { dataset: ['dataset-a'] } }
+    ))
+    expect(transcript.pending).toEqual([])
+    expect(transcript.items).toMatchObject([
+      { type: 'permission', perm: { questions: [{ options }], resolved: { allow: true, answers: { dataset: ['dataset-a'] } } } }
+    ])
+  })
+})
+
 describe('transcript at turn completion', () => {
   it.each([true, false])('stops unresolved tools, including nested calls, when ok=%s without inventing results', (ok) => {
     const transcript = buildTranscript(events(

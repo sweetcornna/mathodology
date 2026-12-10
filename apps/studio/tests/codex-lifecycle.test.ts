@@ -259,6 +259,33 @@ it('sends the real secret only to Codex and emits a redacted answer', async () =
   await app.exit()
 })
 
+it('returns typed values to a Codex MCP elicitation and declines URL flows', async () => {
+  const app = server()
+  await app.initialize()
+  await app.startTurn()
+  app.receive({
+    id: 32, method: 'mcpServer/elicitation/request',
+    params: {
+      mode: 'form', message: 'Choose export settings',
+      requestedSchema: { type: 'object', properties: {
+        size: { type: 'integer', title: 'Size', minimum: 1 },
+        includeSources: { type: 'boolean', title: 'Include sources?' }
+      }, required: ['size'] }
+    }
+  })
+  expect(app.events.at(-1)).toMatchObject({
+    kind: 'permission.request', requestId: '32', toolName: 'elicitation/create', title: 'Choose export settings',
+    questions: [{ id: 'size', required: true }, { id: 'includeSources', required: false }]
+  })
+  expect(() => app.turn.respondPermission('32', true, false, { size: ['0'] })).toThrow('Check the form values')
+  app.turn.respondPermission('32', true, false, { size: ['2'], includeSources: ['false'] })
+  expect(app.sent.at(-1)).toEqual({ id: 32, result: { action: 'accept', content: { size: 2, includeSources: false }, _meta: null } })
+  expect(app.events.at(-1)).toMatchObject({ kind: 'permission.resolved', requestId: '32', allow: true })
+  app.receive({ id: 33, method: 'mcpServer/elicitation/request', params: { mode: 'url', message: 'Sign in', url: 'https://example.test' } })
+  expect(app.sent.at(-1)).toEqual({ id: 33, result: { action: 'decline', content: null, _meta: null } })
+  await app.exit()
+})
+
 it('begins bounded shutdown if initialization never responds', async () => {
   const app = server()
   await vi.advanceTimersByTimeAsync(30_000)

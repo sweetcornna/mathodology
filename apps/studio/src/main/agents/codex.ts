@@ -1,5 +1,6 @@
 import { REDACTED_ANSWER } from '@shared/types'
 import type { AgentAccount, AgentQuestion, FileChange, ModelInfo, PermissionMode, SessionEventBody, TodoItem, Usage } from '@shared/types'
+import { acpFormQuestion, type AcpQuestionPrompt } from './acp-questions'
 import {
   askCli,
   cleanAnswers,
@@ -97,7 +98,7 @@ export class CodexAppServerParser {
   turnId = ''
   threadId = ''
   done = false
-  readonly pending = new Map<string, CodexServerRequest>()
+  readonly pending = new Map<string, CodexServerRequest & { form?: AcpQuestionPrompt }>()
   private items = new Map<string, Json>()
   private usage: Usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, costUsd: 0 }
 
@@ -330,8 +331,14 @@ export class CodexAppServerParser {
       case 'item/permissions/requestApproval':
         // This request grants permission profiles, not a command approval decision.
         return { permissions: {}, scope: 'turn' }
-      case 'mcpServer/elicitation/request':
-        return { action: 'decline', content: null, _meta: null }
+      case 'mcpServer/elicitation/request': {
+        const form = acpFormQuestion(p)
+        if (!form || form === 'decline') return { action: 'decline', content: null, _meta: null }
+        const title = typeof p.message === 'string' ? p.message : form.questions[0].question
+        this.pending.set(requestId, { ...req, form })
+        this.emit({ kind: 'permission.request', requestId, toolName: 'elicitation/create', title, input: null, questions: form.questions })
+        return null
+      }
       default:
         return undefined
     }
@@ -342,6 +349,7 @@ export class CodexAppServerParser {
     const req = this.pending.get(requestId)
     if (!req) return null
     this.pending.delete(requestId)
+    if (req.form) return { id: req.id, result: { ...req.form.cancel, content: null, _meta: null } }
     if (req.method === 'item/tool/requestUserInput') {
       const given = allow ? cleanAnswers(answers) : {}
       return { id: req.id, result: { answers: Object.fromEntries(Object.entries(given).map(([id, list]) => [id, { answers: list }])) } }
@@ -615,6 +623,14 @@ export const codexAdapter: AgentAdapter = {
       },
       respondPermission(requestId, allow, always, raw) {
         const pending = parser.pending.get(requestId)
+        if (pending?.form) {
+          const submission = allow ? pending.form.submit(raw) : undefined
+          if (allow && !submission) throw new Error('Check the form values and try again.')
+          parser.pending.delete(requestId)
+          send({ id: pending.id, result: { content: null, ...(submission?.result ?? pending.form.skip), _meta: null } })
+          sink.emit({ kind: 'permission.resolved', requestId, allow, answers: submission?.answers })
+          return
+        }
         const question = pending?.method === 'item/tool/requestUserInput'
         const secrets = new Set(question ? codexQuestions(pending.params).filter((q) => q.secret).map((q) => q.id) : [])
         const answers = question && allow ? cleanAnswers(raw) : undefined

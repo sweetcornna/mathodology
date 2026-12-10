@@ -150,6 +150,19 @@ describe('Claude Code stream-json', () => {
     expect(claudePermissionResponse(pending, false)).toMatchObject({ behavior: 'deny' })
   })
 
+  it('handles a Qoder question alias and closes a withdrawn SDK question', () => {
+    const s = sink()
+    const p = new ClaudeStreamParser(s, 'qoder')
+    p.line(JSON.stringify({
+      type: 'control_request', request_id: 'qoder-question',
+      request: { subtype: 'can_use_tool', tool_name: 'ask_user_question', input: { questions: [{ question: 'Which contest?' }] } }
+    }))
+    expect(s.events.at(-1)).toMatchObject({ kind: 'permission.request', questions: [{ question: 'Which contest?' }] })
+    p.line(JSON.stringify({ type: 'control_cancel_request', request_id: 'qoder-question' }))
+    expect(p.pending.has('qoder-question')).toBe(false)
+    expect(s.events.at(-1)).toMatchObject({ kind: 'permission.resolved', requestId: 'qoder-question', allow: false })
+  })
+
   it('builds headless arguments', () => {
     const args = claudeArgs({ ...req, resumeId: 'sess-1', model: 'opus', systemAppend: 'S' })
     expect(args).toContain('--include-partial-messages')
