@@ -482,7 +482,11 @@ class TypstTests(unittest.TestCase):
             main_typ = root / 'main.typ'
             sec1 = sub / 'sec1.typ'
             sec2 = nested / 'sec2.typ'
-            main_typ.write_text('#include "chapters/sec1.typ"\n// #include "chapters/ignored.typ"\n@kermack1927\n')
+            main_typ.write_text(
+                '#include /* chapter source */ "chapters/sec1.typ"\n'
+                '// #include "chapters/ignored.typ"\n'
+                '@kermack1927\n'
+            )
             sec1.write_text('#include "nested/sec2.typ"\n#include "../main.typ"\n@vaswani2017\n')
             sec2.write_text('#include "../../main.typ"\n#cite(<lecun2015>)\n')
 
@@ -510,6 +514,37 @@ class TypstTests(unittest.TestCase):
             keys, sources = vr.extract_typst_citations(main_typ)
             self.assertEqual(len(sources), 2)
             self.assertEqual(keys, {'doe2025', 'missing2026'})
+
+    def test_citations_in_typst_code(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            main = Path(tmp, 'main.typ')
+            main.write_text(
+                '#context cite(<context-key>)\n'
+                '#{ cite (<block-key>, form: "prose") }\n'
+                'Text#cite(<markup-key>)\n'
+                '#{ module.cite(<method-label>); my-cite(<other-label>) }\n'
+                r'\#cite(<escaped>)' '\n'
+            )
+            keys, _ = vr.extract_typst_citations(main)
+            self.assertEqual(keys, {'context-key', 'block-key', 'markup-key'})
+
+    def test_does_not_follow_include_examples_in_raw_text_or_strings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            main, real, unused = (root / name for name in ('main.typ', 'real.typ', 'unused.typ'))
+            main.write_text(
+                '``\n'
+                '`example:\n#include "unused.typ"`\n'
+                '````typst\n```\n#include "unused.typ"\n````\n'
+                '#let example = "#include \"unused.typ\""\n'
+                r'\#include "unused.typ"' '\n'
+                '#include "real.typ"\n'
+            )
+            real.write_text('@real-reference\n')
+            unused.write_text('@unused-reference\n')
+            keys, sources = vr.extract_typst_citations(main)
+            self.assertEqual(sources, [main.resolve(), real.resolve()])
+            self.assertEqual(keys, {'real-reference'})
 
     def test_audit_typst_offline_bidirectional_and_strict_orphans(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -612,6 +647,18 @@ class CliTests(unittest.TestCase):
             report_strict = json.loads(out_strict)
             self.assertEqual(report_strict['summary']['fail'], 1)
 
+    def test_offline_rejects_unsupported_input_even_alongside_a_bibliography(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bib = Path(tmp, 'refs.bib')
+            bib.write_text('@article{key, title={A study}}')
+            for name in ('paper.md', 'paper.tex'):
+                with self.subTest(name=name):
+                    paper = Path(tmp, name)
+                    paper.write_text(SIR)
+                    for inputs in ([str(paper)], [str(bib), str(paper)]):
+                        code, out = self.run_cli('--offline', '--json', *inputs)
+                        self.assertEqual((code, out), (2, ''))
+
     def test_online_typst_scans_includes_and_checks_bib_citations(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -631,6 +678,24 @@ class CliTests(unittest.TestCase):
             self.assertEqual(report['summary']['ok'], 2)  # bib entry + prose DOI in included sec.typ
             self.assertEqual(report['summary']['fail'], 1)  # @missing_key
 
+    def test_online_typst_ignores_commented_and_raw_identifiers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            main = Path(tmp, 'main.typ')
+            main.write_text(
+                '// https://doi.org/10.1000/commented\n'
+                '/* Outer comment arXiv:1706.03762\n'
+                '  /* Nested comment 10.1000/nested */\n'
+                '  10.1000/still-commented */\n'
+                '`Example arXiv:1706.03762`\n'
+                f'https://doi.org/{SIR} // 10.1000/inline-comment\n'
+                f'#link("https://doi.org/{SIR}")[Source]\n'
+            )
+            code, out = self.run_cli('--no-openalex', '--json', str(main),
+                                     routes=[(CR + SIR, crossref_work(SIR, SIR_TITLE))])
+        self.assertEqual(code, 0)
+        items = json.loads(out)['items']
+        self.assertEqual([(item['doi'], item['lines']) for item in items], [(SIR, [6, 7])])
+
     def test_strict_inconclusive_exits_1_while_default_exits_0(self):
         down = urllib.error.URLError(OSError('no route'))
         code_default, _ = self.run_cli('--no-openalex', 'doi:10.1000/x', routes=[(CR, down), (RA, down)])
@@ -639,6 +704,22 @@ class CliTests(unittest.TestCase):
                                                routes=[(CR, down), (RA, down)])
         self.assertEqual(code_strict, 1)
         self.assertEqual(json.loads(out_strict)['summary']['inconclusive'], 1)
+
+    def test_strict_inconclusive_still_fails_when_item_has_a_warning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bib = Path(tmp, 'refs.bib')
+            bib.write_text(
+                f'@article{{key, title={{{SIR_TITLE}}}, doi={{{SIR}}}}}\n'
+                '@article{key, title={Other article}, doi={10.1000/other}}\n'
+            )
+            argv = ('--no-openalex', '--max', '1', '--json', str(bib))
+            routes = [(CR + SIR, crossref_work(SIR, SIR_TITLE))]
+            self.assertEqual(self.run_cli(*argv, routes=routes)[0], 0)
+            code, out = self.run_cli('--strict-inconclusive', *argv, routes=routes)
+        self.assertEqual(code, 1)
+        report = json.loads(out)
+        self.assertEqual([item['verdict'] for item in report['items']], ['ok', 'warn'])
+        self.assertEqual([p['level'] for p in report['items'][1]['problems']], ['warn', 'inconclusive'])
 
     def test_text_output_and_network_failure_exit_0(self):
         down = urllib.error.URLError(OSError('no route'))
@@ -692,6 +773,60 @@ class ProxyFallbackTests(unittest.TestCase):
                         self.assertEqual(reply2.status, 200)
                         self.assertEqual(len(proxy_calls), 1)
                         self.assertEqual(len(direct_calls), 2)
+
+    def test_loopback_tls_error_with_string_reason_is_reported(self):
+        error = ssl.SSLError(ssl.SSL_ERROR_SSL, 'wrong version number')
+        error.reason = 'WRONG_VERSION_NUMBER'
+        with (
+            mock.patch('urllib.request.getproxies', return_value={'https': 'http://localhost:7890'}),
+            mock.patch('urllib.request.proxy_bypass', return_value=False),
+            mock.patch('urllib.request.urlopen', side_effect=urllib.error.URLError(error)),
+            mock.patch('urllib.request.build_opener') as build_mock,
+        ):
+            reply = vr.Http(sleep=lambda _: None).get(vr.CROSSREF + '/' + SIR)
+            self.assertIsNone(reply.status)
+            self.assertIn('wrong version number', reply.error)
+            build_mock.assert_not_called()
+
+    def test_failed_direct_retry_leaves_proxy_available_for_later_requests(self):
+        eof = ssl.SSLEOFError(ssl.SSL_ERROR_EOF, 'EOF occurred')
+        failed_body = FakeResponse(200)
+        failed_body.read = mock.Mock(side_effect=OSError('interrupted body'))
+        for label, direct_open, expected_status in (
+            ('timeout', mock.Mock(side_effect=TimeoutError('timed out')), None),
+            ('interrupted response', mock.Mock(return_value=failed_body), None),
+            ('rejected response', mock.Mock(return_value=FakeResponse(403)), 403),
+        ):
+            with (
+                self.subTest(label=label),
+                mock.patch('urllib.request.getproxies', return_value={'https': 'http://localhost:7890'}),
+                mock.patch('urllib.request.proxy_bypass', return_value=False),
+                mock.patch('urllib.request.urlopen', side_effect=[eof, self._ok_resp({})]) as proxy_open,
+                mock.patch('urllib.request.build_opener', return_value=mock.Mock(open=direct_open)),
+            ):
+                http = vr.Http(sleep=lambda _: None, warn=mock.Mock())
+                self.assertEqual(http.get(vr.CROSSREF + '/' + SIR).status, expected_status)
+                self.assertEqual(http.get(vr.CROSSREF + '/10.1000/other').status, 200)
+                self.assertEqual(proxy_open.call_count, 2)
+                direct_open.assert_called_once()
+
+    def test_fallback_warning_only_prints_proxy_hostname(self):
+        proxy = 'http://sample-user:sample-password@[::1]:7890'
+        warning = mock.Mock()
+        direct = mock.Mock(open=mock.Mock(return_value=self._ok_resp({})))
+        with (
+            mock.patch('urllib.request.getproxies', return_value={'https': proxy}),
+            mock.patch('urllib.request.proxy_bypass', return_value=False),
+            mock.patch('urllib.request.urlopen', side_effect=ssl.SSLEOFError(ssl.SSL_ERROR_EOF, 'EOF')),
+            mock.patch('urllib.request.build_opener', return_value=direct),
+        ):
+            reply = vr.Http(sleep=lambda _: None, warn=warning).get(vr.CROSSREF + '/' + SIR)
+            self.assertEqual(reply.status, 200)
+        warning.assert_called_once()
+        message = warning.call_args.args[0]
+        self.assertIn('loopback proxy (::1)', message)
+        self.assertNotIn('sample-user', message)
+        self.assertNotIn('sample-password', message)
 
     def test_scenario_b_loopback_proxy_normal_response_keeps_proxy(self):
         proxy_calls = []

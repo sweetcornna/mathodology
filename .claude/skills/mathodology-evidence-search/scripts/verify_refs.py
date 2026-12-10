@@ -22,8 +22,9 @@ and year, checked for retraction, correction, expression-of-concern and
 withdrawal notices, and given a candidate DOI when they lack one. Preprints are
 flagged and a published version is looked up.
 
-Exit status: 1 if any item fails, 2 on usage errors, 0 otherwise. Standard
-library only. Inputs are only read; no e-mail address or credential is sent.
+Exit status: 1 if any item fails or strict verification is inconclusive,
+2 on usage errors, 0 otherwise. Standard library only. Inputs are only read;
+no e-mail address or credential is sent.
 """
 from __future__ import annotations
 
@@ -299,25 +300,56 @@ def parse_bib(text):
 
 # --- Typst citations ---------------------------------------------------------
 
-TYPST_INCLUDE_RE = re.compile(r'#include\s*\(?\s*"([^"]+)"\s*\)?')
+TYPST_TOKEN_RE = re.compile(
+    r'(?P<include>#include\b)'
+    r'|(?P<url>https?://[^\s<>"`]+)'
+    r'|(?P<escape>\\[^\r\n])'
+    r'|(?P<comment>//[^\r\n]*|/\*)'
+    r'|(?P<raw>(?<!`)`+(?!`))'
+    r'|(?P<string>"(?:\\.|[^"\\\r\n])*")'
+)
+TYPST_BLOCK_COMMENT_BOUNDARY = re.compile(r'/\*|\*/')
+TYPST_INCLUDE_PATH_RE = re.compile(r'\s*\(?\s*"([^"\r\n]+)"')
 TYPST_LABEL_DEF_RE = re.compile(r'<([A-Za-z0-9_.:-]+)>')
-TYPST_CITE_FUNC_RE = re.compile(r'#cite\(\s*<([A-Za-z0-9_.:-]+)>')
-TYPST_AT_REF_RE = re.compile(r'(?<![A-Za-z0-9_."/])@([A-Za-z][A-Za-z0-9_-]*(?:[.:][A-Za-z0-9_-]+)*)')
+TYPST_CITE_FUNC_RE = re.compile(r'(?:(?<!\\)#|(?<![\w.#\\-]))cite\s*\(\s*<([A-Za-z0-9_.:-]+)>')
+TYPST_AT_REF_RE = re.compile(r'(?<![A-Za-z0-9_."/\\])@([A-Za-z][A-Za-z0-9_-]*(?:[.:][A-Za-z0-9_-]+)*)')
 TYPST_STRUCTURAL_PREFIXES = ('fig-', 'tab-', 'eq-', 'sec-', 'app-', 'lst-')
 
 
-def _strip_typst_line_comments(text):
-    """Strip Typst block and line comments while keeping URLs (``https://``) intact."""
-    text = re.sub(r'/\*[\s\S]*?\*/', lambda m: '\n' * m.group(0).count('\n'), text)
-    return re.sub(r'(?m)(?:^|(?<=\s))//.*$', '', text)
+def _typst_tokens(text):
+    """Find include directives and spans whose contents must not be scanned as syntax."""
+    end = 0
+    while match := TYPST_TOKEN_RE.search(text, end):
+        kind = match.lastgroup
+        start, end = match.span()
+        if kind == 'comment' and match[0] == '/*':
+            depth = 1
+            for boundary in TYPST_BLOCK_COMMENT_BOUNDARY.finditer(text, end):
+                depth += 1 if boundary[0] == '/*' else -1
+                if depth == 0:
+                    end = boundary.end()
+                    break
+            else:
+                end = len(text)
+        elif kind == 'raw' and len(match[0]) != 2:  # Two backticks alone are empty raw text.
+            delimiter = match[0]
+            closing = re.compile(rf'(?<!`){delimiter}(?!`)').search(text, end)
+            end = closing.end() if closing else len(text)
+        yield kind, start, end
 
 
-def _strip_typst_comments(text):
-    """Strip comments, raw code spans, and string literals before scanning Typst refs."""
-    text = _strip_typst_line_comments(text)
-    text = re.sub(r'```[\s\S]*?```', '', text)
-    text = re.sub(r'`[^`\n]*`', '', text)
-    return re.sub(r'"(?:\\.|[^"\\\n])*"', '""', text)
+def _mask_typst(text, ignored, *, tokens=None):
+    """Replace specified token spans with whitespace, preserving offsets and line numbers."""
+    if tokens is None:
+        tokens = _typst_tokens(text)
+    parts, pos = [], 0
+    for kind, start, end in tokens:
+        if kind in ignored:
+            parts.append(text[pos:start])
+            parts.append(re.sub(r'[^\r\n]', ' ', text[start:end]))
+            pos = end
+    parts.append(text[pos:])
+    return ''.join(parts)
 
 
 def collect_typst_sources(entry_typ):
@@ -330,9 +362,12 @@ def collect_typst_sources(entry_typ):
             return
         seen.add(resolved)
         visited.append(resolved)
-        text = _strip_typst_line_comments(_read(resolved))
-        for inc in TYPST_INCLUDE_RE.findall(text):
-            _walk(resolved.parent / inc)
+        text = _read(resolved)
+        tokens = list(_typst_tokens(text))
+        without_comments = _mask_typst(text, {'comment'}, tokens=tokens)
+        for kind, _, end in tokens:
+            if kind == 'include' and (path := TYPST_INCLUDE_PATH_RE.match(without_comments, end)):
+                _walk(resolved.parent / path[1])
 
     _walk(Path(entry_typ))
     return visited
@@ -340,16 +375,7 @@ def collect_typst_sources(entry_typ):
 
 def extract_typst_citations(entry_typ):
     """Return ``(citation_keys, sources)`` for Typst files, excluding internal labels."""
-    sources = collect_typst_sources(entry_typ)
-    internal_labels, raw_refs, cite_func_keys = set(), set(), set()
-    for src in sources:
-        text = _strip_typst_comments(_read(src))
-        internal_labels.update(TYPST_LABEL_DEF_RE.findall(text))
-        cite_func_keys.update(TYPST_CITE_FUNC_RE.findall(text))
-        raw_refs.update(TYPST_AT_REF_RE.findall(text))
-    bib_refs = {k for k in raw_refs
-                if k not in internal_labels and not k.startswith(TYPST_STRUCTURAL_PREFIXES)} | cite_func_keys
-    return bib_refs, sources
+    return _collect_typst_citation_state([entry_typ])
 
 
 def _collect_typst_citation_state(typ_paths):
@@ -361,7 +387,7 @@ def _collect_typst_citation_state(typ_paths):
             if src not in seen_sources:
                 seen_sources.add(src)
                 all_sources.append(src)
-                text = _strip_typst_comments(_read(src))
+                text = _mask_typst(_read(src), {'comment', 'raw', 'string', 'url'})
                 internal_labels.update(TYPST_LABEL_DEF_RE.findall(text))
                 cite_func_keys.update(TYPST_CITE_FUNC_RE.findall(text))
                 raw_refs.update(TYPST_AT_REF_RE.findall(text))
@@ -643,8 +669,8 @@ class Reply:
 LOOPBACK_PROXY_HOSTS = {'127.0.0.1', 'localhost', '::1'}
 
 
-def _loopback_proxy(url=None):
-    """Return the active proxy string if ``url`` routes through a local loopback proxy."""
+def _loopback_proxy_host(url=None):
+    """Return the hostname if ``url`` routes through a local loopback proxy."""
     try:
         proxies = urllib.request.getproxies()
     except (OSError, ValueError):
@@ -668,7 +694,7 @@ def _loopback_proxy(url=None):
             continue
         proxy_host = urllib.parse.urlsplit(raw if '://' in raw else f'http://{raw}').hostname
         if (proxy_host or '').lower() in LOOPBACK_PROXY_HOSTS:
-            return raw
+            return proxy_host
         return None
     return None
 
@@ -684,7 +710,8 @@ def _is_ssl_eof(exc):
             getattr(cur, 'errno', None) == ssl.SSL_ERROR_EOF or 'EOF' in str(cur).upper()
         ):
             return True
-        cur = getattr(cur, 'reason', None) or cur.__cause__ or cur.__context__
+        reason = getattr(cur, 'reason', None)
+        cur = reason if isinstance(reason, BaseException) else cur.__cause__ or cur.__context__
     return False
 
 
@@ -737,21 +764,20 @@ class Http:
     def _send(self, url, host, headers):
         request = urllib.request.Request(url, headers=headers)
         if self._custom_fetch:
-            return self._open(request)
-        loopback = _loopback_proxy(url)
+            return self._open(request), False
+        loopback = _loopback_proxy_host(url)
         use_direct = host in self._direct_hosts or (self.bypass_loopback_proxy and bool(loopback))
         try:
-            return self._open(request, direct=use_direct)
+            return self._open(request, direct=use_direct), False
         except urllib.error.HTTPError:
             raise
         except (OSError, http.client.HTTPException, ValueError) as exc:
             if not use_direct and loopback and _is_ssl_eof(exc):
-                self._direct_hosts.add(host)
                 self._warn(
                     f'warning: {host}: SSLEOFError via loopback proxy ({loopback}); '
                     'retrying direct without proxy'
                 )
-                return self._open(request, direct=True)
+                return self._open(request, direct=True), True
             raise
 
     def _pace(self):
@@ -770,8 +796,11 @@ class Http:
             self._pace()
             reply_headers = {}
             try:
-                with self._send(url, host, headers) as resp:
+                response, retried_direct = self._send(url, host, headers)
+                with response as resp:
                     status, body = resp.status, resp.read()
+                if retried_direct and 200 <= status < 300:
+                    self._direct_hosts.add(host)
             except urllib.error.HTTPError as exc:
                 status, body, reply_headers = exc.code, b'', exc.headers or {}
                 exc.close()
@@ -1406,13 +1435,13 @@ def main(argv=None, fetch=None, sleep=time.sleep, progress=None):
     parser.add_argument('inputs', nargs='+', metavar='INPUT', help='.bib/.md/.tex/.typ file, DOI or arXiv:ID')
     parser.add_argument('--json', action='store_true', help='print machine-readable results')
     parser.add_argument('--offline', action='store_true',
-                        help='run offline BibTeX/DOI-syntax and Typst citation integrity checks without network calls')
+                        help='check .bib and .typ files without network calls')
     parser.add_argument('--strict-orphans', action='store_true',
                         help='treat unreferenced .bib entries in Typst citation audits as failures')
     parser.add_argument('--timeout', type=float, default=15.0, help='seconds per request (default 15)')
     parser.add_argument('--max', type=int, default=None, metavar='N', help='cap the number of lookups')
     parser.add_argument('--strict-inconclusive', action='store_true',
-                        help='exit 1 if any item ends inconclusive (network error, timeout, or --max cap)')
+                        help='exit 1 if any verification is inconclusive, even if the item also has a warning')
     parser.add_argument('--no-openalex', action='store_true', help='skip the OpenAlex retraction lookup')
     parser.add_argument('--bypass-loopback-proxy', action='store_true',
                         help='bypass a local loopback proxy (127.0.0.1/localhost/::1) upfront instead of waiting for SSLEOFError')
@@ -1427,6 +1456,8 @@ def main(argv=None, fetch=None, sleep=time.sleep, progress=None):
         path = Path(raw)
         if path.is_file():
             suffix = path.suffix.lower()
+            if args.offline and suffix not in ('.bib', '.typ'):
+                parser.error(f'--offline requires .bib/.typ files, got: {raw}')
             if suffix != '.bib' and suffix not in TEXT_SUFFIXES:
                 parser.error(f'unsupported file type: {raw} (use .bib, .md, .tex or .typ)')
             try:
@@ -1500,7 +1531,8 @@ def _append_typst_text_groups(groups, label, checker):
         if src not in seen:
             seen.add(src)
             src_label = label if src == entry_resolved else str(src)
-            groups.append((src_label, checker.check_text(src_label, _read(src))))
+            text = _mask_typst(_read(src), {'comment', 'raw'})
+            groups.append((src_label, checker.check_text(src_label, text)))
 
 
 def _append_typst_citation_group(groups, sources, args):
@@ -1530,9 +1562,11 @@ def _emit_report(groups, args):
         print(render_text(groups, summary))
     if summary['fail']:
         return 1
-    if args.strict_inconclusive and summary['inconclusive']:
-        print(f"{summary['inconclusive']} reference(s) inconclusive (--strict-inconclusive)", file=sys.stderr)
-        return 1
+    if args.strict_inconclusive:
+        incomplete = sum(any(p['level'] == 'inconclusive' for p in item['problems']) for item in items)
+        if incomplete:
+            print(f'{incomplete} reference(s) inconclusive (--strict-inconclusive)', file=sys.stderr)
+            return 1
     return 0
 
 
