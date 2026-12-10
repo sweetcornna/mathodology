@@ -2,11 +2,13 @@
 """verify_refs.py -- check DOIs and bibliography entries against public registries.
 
 Usage:
-    verify_refs.py [--json] [--timeout S] [--max N] [--no-openalex] INPUT...
+    verify_refs.py [--json] [--offline] [--strict-orphans] [--strict-inconclusive]
+                   [--timeout S] [--max N] [--no-openalex] INPUT...
 
-INPUT is any mix of .bib, .md and .tex files (.txt, .qmd, .rmd and .rst are
-read like Markdown) and bare DOIs or arXiv ids (``arXiv:1706.03762``).
-Commented-out TeX lines are ignored.
+INPUT is any mix of .bib, .md, .tex and .typ files (.txt, .qmd, .rmd and .rst
+are read like Markdown) and bare DOIs or arXiv ids (``arXiv:1706.03762``).
+Commented-out TeX and Typst lines are ignored; ``.typ`` files recursively follow
+``#include`` directives and audit citations against any supplied ``.bib`` files.
 
 Resolution follows Mathodology Studio: Crossref first; otherwise doi.org/ra names
 the registration agency, and metadata comes from DataCite or, for other agencies
@@ -33,6 +35,7 @@ import http.client
 import json
 from pathlib import Path
 import re
+import ssl
 import sys
 import time
 import unicodedata
@@ -49,7 +52,7 @@ CSL_JSON = 'application/vnd.citationstyles.csl+json'
 ARXIV_DOI = '10.48550/arXiv.'
 SEARCH_FIELDS = 'DOI,title,subtitle,author,issued,container-title,type'
 
-TEXT_SUFFIXES = {'.md', '.markdown', '.tex', '.ltx', '.txt', '.qmd', '.rmd', '.rst'}
+TEXT_SUFFIXES = {'.md', '.markdown', '.tex', '.ltx', '.txt', '.qmd', '.rmd', '.rst', '.typ'}
 WEB_TYPES = {'online', 'www', 'webpage', 'electronic'}
 NOT_PUBLISHED_TYPES = {'posted-content', 'peer-review', 'component', 'grant', 'dataset'}
 RANK = {'ok': 0, 'info': 1, 'inconclusive': 2, 'warn': 3, 'fail': 4}
@@ -294,6 +297,163 @@ def parse_bib(text):
     return entries, errors
 
 
+# --- Typst citations ---------------------------------------------------------
+
+TYPST_INCLUDE_RE = re.compile(r'#include\s*\(?\s*"([^"]+)"\s*\)?')
+TYPST_LABEL_DEF_RE = re.compile(r'<([A-Za-z0-9_.:-]+)>')
+TYPST_CITE_FUNC_RE = re.compile(r'#cite\(\s*<([A-Za-z0-9_.:-]+)>')
+TYPST_AT_REF_RE = re.compile(r'(?<![A-Za-z0-9_."/])@([A-Za-z][A-Za-z0-9_-]*(?:[.:][A-Za-z0-9_-]+)*)')
+TYPST_STRUCTURAL_PREFIXES = ('fig-', 'tab-', 'eq-', 'sec-', 'app-', 'lst-')
+
+
+def _strip_typst_line_comments(text):
+    """Strip Typst block and line comments while keeping URLs (``https://``) intact."""
+    text = re.sub(r'/\*[\s\S]*?\*/', lambda m: '\n' * m.group(0).count('\n'), text)
+    return re.sub(r'(?m)(?:^|(?<=\s))//.*$', '', text)
+
+
+def _strip_typst_comments(text):
+    """Strip comments, raw code spans, and string literals before scanning Typst refs."""
+    text = _strip_typst_line_comments(text)
+    text = re.sub(r'```[\s\S]*?```', '', text)
+    text = re.sub(r'`[^`\n]*`', '', text)
+    return re.sub(r'"(?:\\.|[^"\\\n])*"', '""', text)
+
+
+def collect_typst_sources(entry_typ):
+    """Recursively resolve ``#include "..."`` starting from ``entry_typ`` (cycle-safe)."""
+    visited, seen = [], set()
+
+    def _walk(path):
+        resolved = path.resolve()
+        if resolved in seen or not resolved.is_file():
+            return
+        seen.add(resolved)
+        visited.append(resolved)
+        text = _strip_typst_line_comments(_read(resolved))
+        for inc in TYPST_INCLUDE_RE.findall(text):
+            _walk(resolved.parent / inc)
+
+    _walk(Path(entry_typ))
+    return visited
+
+
+def extract_typst_citations(entry_typ):
+    """Return ``(citation_keys, sources)`` for Typst files, excluding internal labels."""
+    sources = collect_typst_sources(entry_typ)
+    internal_labels, raw_refs, cite_func_keys = set(), set(), set()
+    for src in sources:
+        text = _strip_typst_comments(_read(src))
+        internal_labels.update(TYPST_LABEL_DEF_RE.findall(text))
+        cite_func_keys.update(TYPST_CITE_FUNC_RE.findall(text))
+        raw_refs.update(TYPST_AT_REF_RE.findall(text))
+    bib_refs = {k for k in raw_refs
+                if k not in internal_labels and not k.startswith(TYPST_STRUCTURAL_PREFIXES)} | cite_func_keys
+    return bib_refs, sources
+
+
+def _collect_typst_citation_state(typ_paths):
+    """Collect deduplicated Typst sources and bibliography citation keys across ``typ_paths``."""
+    all_sources, seen_sources = [], set()
+    internal_labels, raw_refs, cite_func_keys = set(), set(), set()
+    for entry in typ_paths:
+        for src in collect_typst_sources(entry):
+            if src not in seen_sources:
+                seen_sources.add(src)
+                all_sources.append(src)
+                text = _strip_typst_comments(_read(src))
+                internal_labels.update(TYPST_LABEL_DEF_RE.findall(text))
+                cite_func_keys.update(TYPST_CITE_FUNC_RE.findall(text))
+                raw_refs.update(TYPST_AT_REF_RE.findall(text))
+    cited_keys = {k for k in raw_refs
+                  if k not in internal_labels and not k.startswith(TYPST_STRUCTURAL_PREFIXES)} | cite_func_keys
+    return cited_keys, all_sources
+
+
+def _typst_citation_items(typ_paths, bib_keys, bib_label, *, strict_orphans=False):
+    """Build verification items for undefined Typst citations and orphan ``.bib`` entries."""
+    cited_keys, sources = _collect_typst_citation_state(typ_paths)
+    items = []
+    source_label = str(typ_paths[0]) if len(typ_paths) == 1 else '(typst sources)'
+    for missing in sorted(cited_keys - bib_keys):
+        items.append(finish(new_item(
+            source_label, 'typst', f'@{missing}', key=missing,
+            problems=[{'level': 'fail',
+                       'message': f"undefined citation '@{missing}' in Typst sources (missing from {bib_label})"}])))
+    for orphan in sorted(bib_keys - cited_keys):
+        level = 'fail' if strict_orphans else 'warn'
+        items.append(finish(new_item(
+            bib_label, 'typst', orphan, key=orphan,
+            problems=[{'level': level,
+                       'message': f"orphan bibliography entry '{orphan}' in {bib_label} is never cited in Typst sources"}])))
+    return items, cited_keys, sources
+
+
+def _check_bib_offline_items(source, text):
+    """Validate BibTeX syntax, duplicate keys, DOI syntax, and missing titles without network calls."""
+    entries, errors = parse_bib(text)
+    items = [finish(new_item(source, 'bib', f"line {e['line']}", line=e['line'], lines=[e['line']],
+                             problems=[{'level': 'fail', 'message': f"could not parse entry: {e['message']}"}]))
+             for e in errors]
+    seen_keys = set()
+    bib_keys = set()
+    for entry in entries:
+        key, fields = entry['key'], entry['fields']
+        item = new_item(source, 'bib', key, key=key, entry_type=entry['type'],
+                        line=entry['line'], lines=[entry['line']])
+        if key in bib_keys:
+            add(item, 'fail', f"duplicate citation key '{key}'")
+        elif key.lower() in seen_keys:
+            add(item, 'warn', 'duplicate citation key (case-insensitive)')
+        bib_keys.add(key)
+        seen_keys.add(key.lower())
+        raw_doi = (fields.get('doi') or '').strip()
+        if raw_doi:
+            doi = normalize_doi(tex_doi(raw_doi))
+            if doi:
+                item['doi'] = doi
+            else:
+                item['doi'] = raw_doi
+                item['state'] = 'invalid'
+                add(item, 'fail', f'invalid DOI syntax for {key!r}: {raw_doi!r}')
+        if not (fields.get('title') or '').strip():
+            add(item, 'warn', f"entry '{key}' is missing a title field")
+        items.append(finish(item))
+    return sorted(items, key=lambda i: i['line'] or 0), bib_keys, len(entries)
+
+
+def audit_typst_offline(main_typ, bib_path, *, strict_orphans=False):
+    """Verify ``.bib`` integrity, DOI syntax, and bidirectional Typst citation match offline."""
+    main_typ, bib_path = Path(main_typ), Path(bib_path)
+    if not main_typ.is_file():
+        return 1, {'mode': 'offline', 'sources_scanned': 0, 'bib_entries': 0, 'cited_keys': 0,
+                   'failures': [f'Missing Typst entry source: {main_typ}'], 'warnings': []}
+    if not bib_path.is_file():
+        return 1, {'mode': 'offline', 'sources_scanned': 0, 'bib_entries': 0, 'cited_keys': 0,
+                   'failures': [f'Missing bibliography file: {bib_path}'], 'warnings': []}
+
+    bib_items, bib_keys, entry_count = _check_bib_offline_items(bib_path.name, _read(bib_path))
+    cite_items, cited_keys, sources = _typst_citation_items(
+        [main_typ], bib_keys, bib_path.name, strict_orphans=strict_orphans)
+    failures, warnings = [], []
+    for item in bib_items + cite_items:
+        prefix = f"{item['source']}:{item['line']} " if item['kind'] == 'bib' and item['line'] else ''
+        for prob in item['problems']:
+            if prob['level'] == 'fail':
+                failures.append(f"{prefix}{prob['message']}")
+            elif prob['level'] == 'warn':
+                warnings.append(f"{prefix}{prob['message']}")
+    report = {
+        'mode': 'offline',
+        'sources_scanned': len(sources),
+        'bib_entries': entry_count,
+        'cited_keys': len(cited_keys),
+        'failures': failures,
+        'warnings': warnings,
+    }
+    return (1 if failures else 0), report
+
+
 # --- text comparison ---------------------------------------------------------
 
 SYMBOL_ACCENT = re.compile(r'\\[`\'^"~=.]\s*(?:\{\s*([A-Za-z])\s*\}|([A-Za-z]))')
@@ -480,7 +640,62 @@ class Reply:
         return self.error or f'HTTP {self.status}'
 
 
-def default_fetch(request, timeout):
+LOOPBACK_PROXY_HOSTS = {'127.0.0.1', 'localhost', '::1'}
+
+
+def _loopback_proxy(url=None):
+    """Return the active proxy string if ``url`` routes through a local loopback proxy."""
+    try:
+        proxies = urllib.request.getproxies()
+    except (OSError, ValueError):
+        return None
+    if not proxies:
+        return None
+    schemes = ('https', 'http', 'all')
+    if url:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname or ''
+        try:
+            if host and urllib.request.proxy_bypass(host):
+                return None
+        except (OSError, ValueError):
+            pass
+        scheme = (parts.scheme or 'https').lower()
+        schemes = (scheme, 'all')
+    for scheme in schemes:
+        raw = str(proxies.get(scheme) or '').strip()
+        if not raw:
+            continue
+        proxy_host = urllib.parse.urlsplit(raw if '://' in raw else f'http://{raw}').hostname
+        if (proxy_host or '').lower() in LOOPBACK_PROXY_HOSTS:
+            return raw
+        return None
+    return None
+
+
+def _is_ssl_eof(exc):
+    """Return True if ``exc`` or its cause/reason chain represents a TLS EOF handshake failure."""
+    seen, cur = set(), exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, ssl.SSLEOFError):
+            return True
+        if isinstance(cur, ssl.SSLError) and (
+            getattr(cur, 'errno', None) == ssl.SSL_ERROR_EOF or 'EOF' in str(cur).upper()
+        ):
+            return True
+        cur = getattr(cur, 'reason', None) or cur.__cause__ or cur.__context__
+    return False
+
+
+def _direct_opener():
+    """Return a urllib opener that bypasses OS/environment proxy settings."""
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def default_fetch(request, timeout, *, direct=False, opener=None):
+    if direct:
+        return (opener or _direct_opener()).open(request, timeout=timeout)
     return urllib.request.urlopen(request, timeout=timeout)  # follows redirects
 
 
@@ -495,11 +710,49 @@ class Http:
     """Polite GET client: paced requests, small backoff on 429/5xx, network errors never raised."""
 
     def __init__(self, fetch=None, timeout=15.0, interval=0.34, retries=2,
-                 sleep=time.sleep, clock=time.monotonic):
-        self.fetch, self.timeout, self.interval, self.retries = fetch or default_fetch, timeout, interval, retries
+                 sleep=time.sleep, clock=time.monotonic, bypass_loopback_proxy=False, warn=None):
+        self._custom_fetch = fetch is not None
+        self.fetch = fetch or default_fetch
+        self.timeout, self.interval, self.retries = timeout, interval, retries
         self.sleep, self.clock = sleep, clock
+        self.bypass_loopback_proxy = bypass_loopback_proxy
+        self._warn = warn or (lambda msg: print(msg, file=sys.stderr))
         self._next = 0.0
         self._network_failures = {}
+        self._direct_hosts = set()
+        self._opener = None
+
+    def _get_direct_opener(self):
+        if self._opener is None:
+            self._opener = _direct_opener()
+        return self._opener
+
+    def _open(self, request, *, direct=False):
+        if self._custom_fetch:
+            return self.fetch(request, self.timeout)
+        if direct:
+            return self.fetch(request, self.timeout, direct=True, opener=self._get_direct_opener())
+        return self.fetch(request, self.timeout)
+
+    def _send(self, url, host, headers):
+        request = urllib.request.Request(url, headers=headers)
+        if self._custom_fetch:
+            return self._open(request)
+        loopback = _loopback_proxy(url)
+        use_direct = host in self._direct_hosts or (self.bypass_loopback_proxy and bool(loopback))
+        try:
+            return self._open(request, direct=use_direct)
+        except urllib.error.HTTPError:
+            raise
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            if not use_direct and loopback and _is_ssl_eof(exc):
+                self._direct_hosts.add(host)
+                self._warn(
+                    f'warning: {host}: SSLEOFError via loopback proxy ({loopback}); '
+                    'retrying direct without proxy'
+                )
+                return self._open(request, direct=True)
+            raise
 
     def _pace(self):
         now = self.clock()
@@ -517,7 +770,7 @@ class Http:
             self._pace()
             reply_headers = {}
             try:
-                with self.fetch(urllib.request.Request(url, headers=headers), self.timeout) as resp:
+                with self._send(url, host, headers) as resp:
                     status, body = resp.status, resp.read()
             except urllib.error.HTTPError as exc:
                 status, body, reply_headers = exc.code, b'', exc.headers or {}
@@ -1150,11 +1403,19 @@ def main(argv=None, fetch=None, sleep=time.sleep, progress=None):
     parser = argparse.ArgumentParser(
         description='Check DOIs, arXiv ids and .bib entries against Crossref, DataCite and doi.org.',
         epilog='Exit status: 1 if any item fails, 2 on usage errors, 0 otherwise.')
-    parser.add_argument('inputs', nargs='+', metavar='INPUT', help='.bib/.md/.tex file, DOI or arXiv:ID')
+    parser.add_argument('inputs', nargs='+', metavar='INPUT', help='.bib/.md/.tex/.typ file, DOI or arXiv:ID')
     parser.add_argument('--json', action='store_true', help='print machine-readable results')
+    parser.add_argument('--offline', action='store_true',
+                        help='run offline BibTeX/DOI-syntax and Typst citation integrity checks without network calls')
+    parser.add_argument('--strict-orphans', action='store_true',
+                        help='treat unreferenced .bib entries in Typst citation audits as failures')
     parser.add_argument('--timeout', type=float, default=15.0, help='seconds per request (default 15)')
     parser.add_argument('--max', type=int, default=None, metavar='N', help='cap the number of lookups')
+    parser.add_argument('--strict-inconclusive', action='store_true',
+                        help='exit 1 if any item ends inconclusive (network error, timeout, or --max cap)')
     parser.add_argument('--no-openalex', action='store_true', help='skip the OpenAlex retraction lookup')
+    parser.add_argument('--bypass-loopback-proxy', action='store_true',
+                        help='bypass a local loopback proxy (127.0.0.1/localhost/::1) upfront instead of waiting for SSLEOFError')
     args = parser.parse_args(argv)
     if args.timeout <= 0:
         parser.error('--timeout must be positive')
@@ -1167,7 +1428,7 @@ def main(argv=None, fetch=None, sleep=time.sleep, progress=None):
         if path.is_file():
             suffix = path.suffix.lower()
             if suffix != '.bib' and suffix not in TEXT_SUFFIXES:
-                parser.error(f'unsupported file type: {raw} (use .bib, .md or .tex)')
+                parser.error(f'unsupported file type: {raw} (use .bib, .md, .tex or .typ)')
             try:
                 sources.append((raw, suffix, _read(path)))
             except OSError as exc:
@@ -1175,28 +1436,90 @@ def main(argv=None, fetch=None, sleep=time.sleep, progress=None):
         elif path.exists():
             parser.error(f'not a regular file: {raw}')
         else:
+            if args.offline:
+                parser.error(f'--offline requires existing .bib/.typ files, got: {raw}')
             doi = normalize_doi(raw)
             match = None if doi else ARG_ARXIV.match(raw.strip())
             if not doi and not match and not DOI_LIKE.match(raw.strip()):
                 parser.error(f'no such file, and not a DOI or arXiv:ID: {raw}')
             bare.append((raw, doi, match.group(1) if match else None))  # DOI-like but invalid: reported
 
+    if args.offline:
+        return _run_offline_cli(parser, sources, args)
+
     if hasattr(sys.stdout, 'reconfigure'):
         sys.stdout.reconfigure(errors='replace')
     show = sys.stderr.isatty() if progress is None else progress
-    checker = Checker(Resolver(Http(fetch, timeout=args.timeout, sleep=sleep), openalex=not args.no_openalex),
-                      max_lookups=args.max)
+    checker = Checker(
+        Resolver(
+            Http(fetch, timeout=args.timeout, sleep=sleep, bypass_loopback_proxy=args.bypass_loopback_proxy),
+            openalex=not args.no_openalex,
+        ),
+        max_lookups=args.max,
+    )
     groups = []
     for index, (label, suffix, text) in enumerate(sources, 1):
         if show:
             print(f'checking {label} ({index}/{len(sources)})', file=sys.stderr)
         if suffix == '.bib':
             groups.append((label, checker.check_bib(label, text)))
+        elif suffix == '.typ':
+            _append_typst_text_groups(groups, label, checker)
         else:
             groups.append((label, checker.check_text(label, text, tex=suffix in ('.tex', '.ltx'))))
+    _append_typst_citation_group(groups, sources, args)
     if bare:
         groups.append(('(command line)', [checker.check_arg(raw, doi, arxiv) for raw, doi, arxiv in bare]))
+    return _emit_report(groups, args)
 
+
+def _run_offline_cli(parser, sources, args):
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(errors='replace')
+    typ_paths = [Path(label) for label, suffix, _ in sources if suffix == '.typ']
+    bib_sources = [(label, text) for label, suffix, text in sources if suffix == '.bib']
+    if typ_paths and not bib_sources:
+        parser.error('--offline Typst citation audit requires at least one .bib file')
+    groups, all_bib_keys = [], set()
+    for label, text in bib_sources:
+        bib_items, bib_keys, _ = _check_bib_offline_items(label, text)
+        all_bib_keys.update(bib_keys)
+        groups.append((label, bib_items))
+    if typ_paths:
+        bib_label = ', '.join(label for label, _ in bib_sources)
+        cite_items, _, _ = _typst_citation_items(
+            typ_paths, all_bib_keys, bib_label, strict_orphans=args.strict_orphans)
+        groups.append(('(typst citations)', cite_items))
+    return _emit_report(groups, args)
+
+
+def _append_typst_text_groups(groups, label, checker):
+    seen = {Path(existing).resolve() for existing, _ in groups if existing != '(command line)'}
+    entry_resolved = Path(label).resolve()
+    for src in collect_typst_sources(Path(label)):
+        if src not in seen:
+            seen.add(src)
+            src_label = label if src == entry_resolved else str(src)
+            groups.append((src_label, checker.check_text(src_label, _read(src))))
+
+
+def _append_typst_citation_group(groups, sources, args):
+    typ_paths = [Path(label) for label, suffix, _ in sources if suffix == '.typ']
+    bib_sources = [(label, text) for label, suffix, text in sources if suffix == '.bib']
+    if not (typ_paths and bib_sources):
+        return
+    all_bib_keys = set()
+    for _, text in bib_sources:
+        entries, _ = parse_bib(text)
+        all_bib_keys.update(e['key'] for e in entries)
+    bib_label = ', '.join(label for label, _ in bib_sources)
+    cite_items, _, _ = _typst_citation_items(
+        typ_paths, all_bib_keys, bib_label, strict_orphans=args.strict_orphans)
+    if cite_items:
+        groups.append(('(typst citations)', cite_items))
+
+
+def _emit_report(groups, args):
     items = [item for _, group in groups for item in group]
     summary = summarize(items)
     if args.json:
@@ -1205,7 +1528,12 @@ def main(argv=None, fetch=None, sleep=time.sleep, progress=None):
                          indent=2, ensure_ascii=False))
     else:
         print(render_text(groups, summary))
-    return 1 if summary['fail'] else 0
+    if summary['fail']:
+        return 1
+    if args.strict_inconclusive and summary['inconclusive']:
+        print(f"{summary['inconclusive']} reference(s) inconclusive (--strict-inconclusive)", file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == '__main__':

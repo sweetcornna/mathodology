@@ -11,9 +11,11 @@ import io
 import json
 import os
 from pathlib import Path
+import ssl
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import urllib.error
 
 sys.dont_write_bytecode = True
@@ -470,6 +472,76 @@ class ResolverTests(unittest.TestCase):
         self.assertEqual(len(net.calls), 1)
 
 
+class TypstTests(unittest.TestCase):
+    def test_recursive_include_and_cycle_protection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sub = root / 'chapters'
+            nested = sub / 'nested'
+            nested.mkdir(parents=True)
+            main_typ = root / 'main.typ'
+            sec1 = sub / 'sec1.typ'
+            sec2 = nested / 'sec2.typ'
+            main_typ.write_text('#include "chapters/sec1.typ"\n// #include "chapters/ignored.typ"\n@kermack1927\n')
+            sec1.write_text('#include "nested/sec2.typ"\n#include "../main.typ"\n@vaswani2017\n')
+            sec2.write_text('#include "../../main.typ"\n#cite(<lecun2015>)\n')
+
+            sources = vr.collect_typst_sources(main_typ)
+            self.assertEqual(sources, [main_typ.resolve(), sec1.resolve(), sec2.resolve()])
+            keys, _ = vr.extract_typst_citations(main_typ)
+            self.assertEqual(keys, {'kermack1927', 'vaswani2017', 'lecun2015'})
+
+    def test_filters_internal_labels_structural_prefixes_and_imports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            main_typ = root / 'main.typ'
+            sec = root / 'sec.typ'
+            main_typ.write_text(
+                '#import "@preview/cetz:0.2.0": canvas\n'
+                '#include "sec.typ"\n'
+                '= Introduction <custom-label>\n'
+                'See @fig-1, @tab-summary, @eq-loss, @sec-method, @custom-label, and @doe2025.\n'
+                'Contact user@example.com or visit "https://example.com/@ignored".\n'
+                '// @commented_out\n'
+                '/* @block_commented */\n'
+                '`@raw_code_ref`\n'
+            )
+            sec.write_text('Further details #cite(<doe2025>, form: "prose") and @missing2026.\n')
+            keys, sources = vr.extract_typst_citations(main_typ)
+            self.assertEqual(len(sources), 2)
+            self.assertEqual(keys, {'doe2025', 'missing2026'})
+
+    def test_audit_typst_offline_bidirectional_and_strict_orphans(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            main_typ = root / 'main.typ'
+            sec = root / 'sec.typ'
+            bib = root / 'refs.bib'
+            main_typ.write_text('#include "sec.typ"\n= Intro <intro>\n@intro @fig-1 @doe2025\n')
+            sec.write_text('Also @unknown2026.\n')
+            bib.write_text(
+                '@article{doe2025, title={Valid Study}, doi={10.1098/rspa.1927.0118}}\n'
+                '@article{orphan2024, title={Unused Entry}, doi={10.1000/unused}}\n'
+            )
+            rc, report = vr.audit_typst_offline(main_typ, bib)
+            self.assertEqual(rc, 1)
+            self.assertEqual(report['sources_scanned'], 2)
+            self.assertEqual(report['bib_entries'], 2)
+            self.assertEqual(report['cited_keys'], 2)
+            self.assertTrue(any("'@unknown2026'" in f for f in report['failures']))
+            self.assertTrue(any("'orphan2024'" in w for w in report['warnings']))
+
+            sec.write_text('All resolved.\n')
+            rc_warn, report_warn = vr.audit_typst_offline(main_typ, bib, strict_orphans=False)
+            self.assertEqual(rc_warn, 0)
+            self.assertEqual(report_warn['failures'], [])
+            self.assertEqual(len(report_warn['warnings']), 1)
+
+            rc_strict, report_strict = vr.audit_typst_offline(main_typ, bib, strict_orphans=True)
+            self.assertEqual(rc_strict, 1)
+            self.assertTrue(any("'orphan2024'" in f for f in report_strict['failures']))
+
+
 class CliTests(unittest.TestCase):
     def run_cli(self, *argv, routes=()):
         out, net = io.StringIO(), FakeNet(routes)
@@ -514,12 +586,192 @@ class CliTests(unittest.TestCase):
         self.assertEqual(report['items'][0]['openalex']['status'], 'disabled')
         self.assertEqual((report['items'][1]['location'], report['items'][1]['state']), ('line 1', 'not_found'))
 
+    def test_offline_typst_cli_json_and_strict_orphans(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sub = root / 'sections'
+            sub.mkdir()
+            main_typ = root / 'main.typ'
+            sec = sub / 'method.typ'
+            bib = root / 'refs.bib'
+            main_typ.write_text('#include "sections/method.typ"\n= Model <model-sec>\nSee @model-sec @fig-2 @doe2025.\n')
+            sec.write_text('Check #cite(<smith2024>).\n')
+            bib.write_text(
+                '@article{doe2025, title={Study A}, doi={10.1098/rspa.1927.0118}}\n'
+                '@article{smith2024, title={Study B}, doi={10.1000/smith}}\n'
+                '@article{unused2023, title={Orphan}}\n'
+            )
+            code, out = self.run_cli('--offline', '--json', str(main_typ), str(bib))
+            self.assertEqual(code, 0)
+            report = json.loads(out)
+            self.assertEqual(report['summary']['fail'], 0)
+            self.assertEqual(report['summary']['warn'], 1)
+
+            code_strict, out_strict = self.run_cli('--offline', '--strict-orphans', '--json', str(main_typ), str(bib))
+            self.assertEqual(code_strict, 1)
+            report_strict = json.loads(out_strict)
+            self.assertEqual(report_strict['summary']['fail'], 1)
+
+    def test_online_typst_scans_includes_and_checks_bib_citations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sec = root / 'sec.typ'
+            main_typ = root / 'main.typ'
+            bib = root / 'refs.bib'
+            sec.write_text('Prose DOI https://doi.org/10.1098/rspa.1927.0118 and @kermack1927.\n')
+            main_typ.write_text('#include "sec.typ"\nSee @fig-1 and @missing_key.\n')
+            bib.write_text(
+                '@article{kermack1927, title={A contribution to the mathematical theory of epidemics}, '
+                'author={Kermack, W. O.}, year={1927}, doi={10.1098/rspa.1927.0118}}\n'
+            )
+            code, out = self.run_cli('--no-openalex', '--json', str(main_typ), str(bib),
+                                     routes=[(CR + '10.1098', crossref_work(SIR, SIR_TITLE))])
+            self.assertEqual(code, 1)
+            report = json.loads(out)
+            self.assertEqual(report['summary']['ok'], 2)  # bib entry + prose DOI in included sec.typ
+            self.assertEqual(report['summary']['fail'], 1)  # @missing_key
+
+    def test_strict_inconclusive_exits_1_while_default_exits_0(self):
+        down = urllib.error.URLError(OSError('no route'))
+        code_default, _ = self.run_cli('--no-openalex', 'doi:10.1000/x', routes=[(CR, down), (RA, down)])
+        self.assertEqual(code_default, 0)
+        code_strict, out_strict = self.run_cli('--no-openalex', '--strict-inconclusive', '--json', 'doi:10.1000/x',
+                                               routes=[(CR, down), (RA, down)])
+        self.assertEqual(code_strict, 1)
+        self.assertEqual(json.loads(out_strict)['summary']['inconclusive'], 1)
+
     def test_text_output_and_network_failure_exit_0(self):
         down = urllib.error.URLError(OSError('no route'))
         code, out = self.run_cli('--no-openalex', 'doi:10.1000/x', routes=[(CR, down), (RA, down)])
         self.assertEqual(code, 0)
         self.assertIn('INCONCLUSIVE', out)
         self.assertIn('Summary: 0 ok, 0 warn, 0 fail, 1 inconclusive, 0 info (1 items)', out)
+
+
+class ProxyFallbackTests(unittest.TestCase):
+    def _ok_resp(self, payload):
+        return FakeResponse(200, json.dumps(payload).encode())
+
+    def test_scenario_a_loopback_proxy_ssleoferror_falls_back_to_direct(self):
+        for proxy_val in ('http://127.0.0.1:7890', 'http://localhost:7890', 'http://[::1]:7890'):
+            for exc in (
+                ssl.SSLEOFError(8, 'EOF occurred in violation of protocol'),
+                urllib.error.URLError(ssl.SSLEOFError(8, 'UNEXPECTED_EOF_WHILE_READING')),
+            ):
+                with self.subTest(proxy=proxy_val, exc=type(exc).__name__):
+                    proxy_calls, direct_calls, warnings = [], [], []
+                    payload = crossref_work(SIR, SIR_TITLE)[1]
+
+                    class FakeDirectOpener:
+                        def open(self, req, timeout):
+                            direct_calls.append((req.full_url, timeout))
+                            return self._resp()
+
+                        def _resp(self):
+                            return FakeResponse(200, json.dumps(payload).encode())
+
+                    def fake_urlopen(req, timeout):
+                        proxy_calls.append((req.full_url, timeout))
+                        raise exc
+
+                    with (
+                        mock.patch('urllib.request.getproxies', return_value={'https': proxy_val}),
+                        mock.patch('urllib.request.proxy_bypass', return_value=False),
+                        mock.patch('urllib.request.urlopen', side_effect=fake_urlopen),
+                        mock.patch('urllib.request.build_opener', return_value=FakeDirectOpener()) as build_mock,
+                    ):
+                        http = vr.Http(timeout=5, sleep=lambda _: None, warn=warnings.append)
+                        reply = http.get(vr.CROSSREF + '/' + SIR)
+                        self.assertEqual(reply.status, 200)
+                        self.assertEqual(len(proxy_calls), 1)
+                        self.assertEqual(len(direct_calls), 1)
+                        self.assertEqual(build_mock.call_count, 1)
+                        self.assertTrue(any('retrying direct without proxy' in w for w in warnings))
+                        # Subsequent request to the same host uses direct directly without failing on proxy again
+                        reply2 = http.get(vr.CROSSREF + '/10.1000/other')
+                        self.assertEqual(reply2.status, 200)
+                        self.assertEqual(len(proxy_calls), 1)
+                        self.assertEqual(len(direct_calls), 2)
+
+    def test_scenario_b_loopback_proxy_normal_response_keeps_proxy(self):
+        proxy_calls = []
+        payload = crossref_work(SIR, SIR_TITLE)[1]
+
+        def fake_urlopen(req, timeout):
+            proxy_calls.append(req.full_url)
+            return self._ok_resp(payload)
+
+        with (
+            mock.patch('urllib.request.getproxies', return_value={'https': 'http://127.0.0.1:7890'}),
+            mock.patch('urllib.request.proxy_bypass', return_value=False),
+            mock.patch('urllib.request.urlopen', side_effect=fake_urlopen),
+            mock.patch('urllib.request.build_opener') as build_mock,
+        ):
+            http = vr.Http(timeout=5, sleep=lambda _: None)
+            reply = http.get(vr.CROSSREF + '/' + SIR)
+            self.assertEqual(reply.status, 200)
+            self.assertEqual(len(proxy_calls), 1)
+            build_mock.assert_not_called()
+
+    def test_scenario_c_non_loopback_corporate_proxy_ssleoferror_is_not_bypassed(self):
+        eof = urllib.error.URLError(ssl.SSLEOFError(8, 'EOF occurred'))
+        with (
+            mock.patch('urllib.request.getproxies', return_value={'https': 'http://proxy.corp.example:8080'}),
+            mock.patch('urllib.request.proxy_bypass', return_value=False),
+            mock.patch('urllib.request.urlopen', side_effect=eof) as urlopen_mock,
+            mock.patch('urllib.request.build_opener') as build_mock,
+        ):
+            http = vr.Http(timeout=5, sleep=lambda _: None)
+            reply = http.get(vr.CROSSREF + '/' + SIR)
+            self.assertIsNone(reply.status)
+            self.assertIn('SSLEOFError', reply.error)
+            self.assertEqual(urlopen_mock.call_count, 1)
+            build_mock.assert_not_called()
+
+    def test_scenario_d_cli_bypass_loopback_proxy_flag(self):
+        payload = crossref_work(SIR, SIR_TITLE)[1]
+        direct_urls = []
+
+        class FakeDirectOpener:
+            def open(self, req, timeout):
+                direct_urls.append(req.full_url)
+                return FakeResponse(200, json.dumps(payload).encode())
+
+        with (
+            mock.patch('urllib.request.getproxies', return_value={'https': 'http://127.0.0.1:7890'}),
+            mock.patch('urllib.request.proxy_bypass', return_value=False),
+            mock.patch('urllib.request.urlopen') as urlopen_mock,
+            mock.patch('urllib.request.build_opener', return_value=FakeDirectOpener()),
+        ):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                code = vr.main(['--no-openalex', '--bypass-loopback-proxy', '--json', SIR],
+                               sleep=lambda _: None, progress=False)
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out.getvalue())['summary']['ok'], 1)
+            urlopen_mock.assert_not_called()
+            self.assertEqual(direct_urls, [vr.CROSSREF + '/' + SIR])
+
+        # Explicit --bypass-loopback-proxy still never bypasses a non-loopback corporate proxy
+        corp_urls = []
+
+        def fake_corp_urlopen(req, timeout):
+            corp_urls.append(req.full_url)
+            return self._ok_resp(payload)
+
+        with (
+            mock.patch('urllib.request.getproxies', return_value={'https': 'http://proxy.corp.example:8080'}),
+            mock.patch('urllib.request.proxy_bypass', return_value=False),
+            mock.patch('urllib.request.urlopen', side_effect=fake_corp_urlopen),
+            mock.patch('urllib.request.build_opener') as build_mock,
+        ):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                code = vr.main(['--no-openalex', '--bypass-loopback-proxy', '--json', SIR],
+                               sleep=lambda _: None, progress=False)
+            self.assertEqual(code, 0)
+            self.assertEqual(corp_urls, [vr.CROSSREF + '/' + SIR])
+            build_mock.assert_not_called()
 
 
 if __name__ == '__main__':
