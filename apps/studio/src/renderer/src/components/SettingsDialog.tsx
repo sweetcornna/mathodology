@@ -22,7 +22,7 @@ export function SettingsDialog() {
   const section = useStudio((s) => s.settingsSection)
   const setDialog = useStudio((s) => s.setDialog)
   const settings = useStudio((s) => s.settings)
-  if (!settings) return null
+  if (!open || !settings) return null
   return (
     <Modal open={open} onClose={() => setDialog(null)} width={860} label={t('settings.title')}>
       <div className="flex h-[min(640px,calc(100vh-80px))]">

@@ -33,14 +33,16 @@ export function workspaceHandlers(deps: {
   window(): BrowserWindow | null; push: StudioPush; ensureHumanizer(project: Project): void
 }) {
   const { store, sessions, reviews, detection, kitRoot, getSettings, setSettings, applyTheme, window, push, ensureHumanizer } = deps
+  const samePath = (a: string, b: string): boolean =>
+    process.platform === 'win32' ? resolve(a).toLowerCase() === resolve(b).toLowerCase() : resolve(a) === resolve(b)
   const openable = (path: string): boolean =>
-    isAbsolute(path) && (resolve(path) === resolve(app.getPath('userData')) || store.projects.some((p) => within(p.path, path)))
+    isAbsolute(path) && (samePath(path, app.getPath('userData')) || store.projects.some((p) => within(p.path, path)))
   return {
     'app:info': () => ({
       version: app.getVersion(),
       platform: process.platform,
       userData: app.getPath('userData'),
-      kit: readKit(kitRoot)
+      kit: readKit(kitRoot, { cache: app.isPackaged })
     }),
     'settings:get': getSettings,
     'settings:set': (patch) => {
@@ -69,7 +71,13 @@ export function workspaceHandlers(deps: {
     'projects:create': (input) => {
       let path: string
       if (input.existingPath) {
-        if (!isAbsolute(input.existingPath) || !statSync(input.existingPath).isDirectory()) throw new Error('Choose an existing project folder')
+        let isDir = false
+        try {
+          isDir = isAbsolute(input.existingPath) && statSync(input.existingPath).isDirectory()
+        } catch {
+          isDir = false
+        }
+        if (!isDir) throw new Error('Choose an existing project folder')
         path = input.existingPath
       } else {
         const parent = input.parentDir || getSettings().workspaceRoot
@@ -153,14 +161,18 @@ export function workspaceHandlers(deps: {
       await shell.openExternal(url)
     },
     'dialog:pickFolder': async (title) => {
-      const r = await dialog.showOpenDialog(window()!, {
+      const w = window()
+      const opts: Electron.OpenDialogOptions = {
         title,
         properties: ['openDirectory', 'createDirectory']
-      })
+      }
+      const r = w ? await dialog.showOpenDialog(w, opts) : await dialog.showOpenDialog(opts)
       return r.canceled ? null : r.filePaths[0]
     },
     'dialog:pickFiles': async () => {
-      const r = await dialog.showOpenDialog(window()!, { properties: ['openFile', 'multiSelections'] })
+      const w = window()
+      const opts: Electron.OpenDialogOptions = { properties: ['openFile', 'multiSelections'] }
+      const r = w ? await dialog.showOpenDialog(w, opts) : await dialog.showOpenDialog(opts)
       return r.canceled ? [] : r.filePaths
     }
   } satisfies Partial<StudioHandlers>

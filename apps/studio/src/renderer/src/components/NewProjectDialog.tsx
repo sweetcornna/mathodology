@@ -146,6 +146,7 @@ export function NewProjectDialog() {
   useEffect(() => {
     if (open) setKey((k) => k + 1)
   }, [open])
+  if (!open) return null
   return (
     <Modal open={open} onClose={() => setDialog(null)} title={t('project.new')} width={560}>
       <NewProjectForm key={key} onDone={() => setDialog(null)} onCancel={() => setDialog(null)} />

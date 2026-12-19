@@ -43,19 +43,25 @@ const htmlCache = new Map<string, string>()
 
 let core: Promise<HighlighterCore> | null = null
 const loaded = new Set<string>()
+const loading = new Map<string, Promise<void>>()
 
 function highlighter(): Promise<HighlighterCore> {
-  core ??= (async () => {
-    const [{ createHighlighterCore }, { createJavaScriptRegexEngine }] = await Promise.all([
-      import('shiki/core'),
-      import('shiki/engine/javascript')
-    ])
-    return createHighlighterCore({
-      themes: [import('shiki/themes/github-light.mjs'), import('shiki/themes/github-dark-dimmed.mjs')],
-      langs: [],
-      engine: createJavaScriptRegexEngine()
+  if (!core) {
+    core = (async () => {
+      const [{ createHighlighterCore }, { createJavaScriptRegexEngine }] = await Promise.all([
+        import('shiki/core'),
+        import('shiki/engine/javascript')
+      ])
+      return createHighlighterCore({
+        themes: [import('shiki/themes/github-light.mjs'), import('shiki/themes/github-dark-dimmed.mjs')],
+        langs: [],
+        engine: createJavaScriptRegexEngine()
+      })
+    })().catch((err) => {
+      core = null
+      throw err
     })
-  })()
+  }
   return core
 }
 
@@ -91,8 +97,17 @@ export async function highlight(code: string, lang: string): Promise<string> {
   const h = await highlighter()
   const name = ALIAS[key] ?? key
   if (!loaded.has(name)) {
-    await h.loadLanguage((await loader()) as never)
-    loaded.add(name)
+    let p = loading.get(name)
+    if (!p) {
+      p = (async () => {
+        await h.loadLanguage((await loader()) as never)
+        loaded.add(name)
+      })().finally(() => {
+        loading.delete(name)
+      })
+      loading.set(name, p)
+    }
+    await p
   }
   const html = h.codeToHtml(code, {
     lang: name,

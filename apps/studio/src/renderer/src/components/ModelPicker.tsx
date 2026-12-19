@@ -1,8 +1,8 @@
 import { useMemo, useState } from 'react'
 import { Popover } from 'radix-ui'
 import { Command } from 'cmdk'
-import { Check, ChevronDown, Search } from 'lucide-react'
-import type { AgentId, AgentInfo, ModelInfo } from '@shared/types'
+import { Check, ChevronDown, Search, Star } from 'lucide-react'
+import type { AgentId, AgentInfo, AgentSettings, ModelInfo } from '@shared/types'
 import { useT, type MessageKey } from '../lib/i18n'
 import { useStudio } from '../store'
 import { AgentGlyph, ModelIcon } from './BrandIcon'
@@ -81,7 +81,9 @@ export function ModelPicker({ pill }: { pill?: boolean }) {
   const agents = useStudio((s) => s.agents)
   const draft = useStudio((s) => s.draft)
   const setDraft = useStudio((s) => s.setDraft)
-  const fallback = useStudio((s) => s.settings?.agents[s.draft.agent]?.defaultModel ?? '')
+  const settings = useStudio((s) => s.settings)
+  const saveSettings = useStudio((s) => s.saveSettings)
+  const fallback = settings?.agents[draft.agent]?.defaultModel ?? ''
   const [open, setOpen] = useState(false)
   const agent = agents.find((a) => a.id === draft.agent)
   const models = agent?.models ?? []
@@ -89,6 +91,24 @@ export function ModelPicker({ pill }: { pill?: boolean }) {
   const model = models.find((m) => m.id === effective) ?? models[0]
   const groups = useMemo(() => grouped(models), [models])
   const label = (m: ModelInfo | undefined): string => (!m || !m.id ? t('composer.default') : m.label)
+  const isStartupDefault = Boolean(
+    settings &&
+    settings.defaultAgent === draft.agent &&
+    (settings.agents[draft.agent]?.defaultModel ?? '') === (model?.id ?? '')
+  )
+  const setAsDefault = (): void => {
+    if (!settings) return
+    const cur: AgentSettings = settings.agents[draft.agent] ?? {
+      binaryPath: '',
+      defaultModel: '',
+      extraArgs: '',
+      env: ''
+    }
+    void saveSettings({
+      defaultAgent: draft.agent,
+      agents: { [draft.agent]: { ...cur, defaultModel: model?.id ?? '' } }
+    })
+  }
 
   return (
     <Popover.Root open={open} onOpenChange={setOpen}>
@@ -109,7 +129,11 @@ export function ModelPicker({ pill }: { pill?: boolean }) {
       </Popover.Trigger>
       <Popover.Portal>
         <Popover.Content side="top" align="end" sideOffset={8} className="menu flex w-[360px] flex-col overflow-hidden p-0" style={{ maxHeight: 'min(520px, var(--radix-popover-content-available-height))' }}>
-          <AgentTabs agents={agents} value={draft.agent} onPick={(id) => setDraft({ agent: id, model: '', effort: '' })} />
+          <AgentTabs
+            agents={agents}
+            value={draft.agent}
+            onPick={(id) => setDraft({ agent: id, model: settings?.agents[id]?.defaultModel ?? '', effort: '' })}
+          />
           <Command loop className="flex min-h-0 flex-1 flex-col">
             {models.length > 8 && (
               <div className="flex items-center gap-2 border-b border-line px-3">
@@ -152,6 +176,23 @@ export function ModelPicker({ pill }: { pill?: boolean }) {
             </Command.List>
           </Command>
           {model?.efforts?.length ? <EffortRow model={model} value={draft.effort} onPick={(effort) => setDraft({ effort })} /> : null}
+          {settings && (
+            <div className="flex items-center justify-between border-t border-line px-3 py-2">
+              <button
+                type="button"
+                disabled={isStartupDefault}
+                onClick={setAsDefault}
+                className={`flex w-full items-center justify-center gap-1.5 rounded-[7px] py-1.5 text-[0.82rem] transition-colors ${
+                  isStartupDefault
+                    ? 'bg-surface-2 text-fg-3'
+                    : 'bg-surface-2 text-fg-2 hover:bg-surface-3 hover:text-fg'
+                }`}
+              >
+                {isStartupDefault ? <Check size={13} className="text-accent" /> : <Star size={13} />}
+                <span>{t(isStartupDefault ? 'composer.isDefault' : 'composer.setDefault')}</span>
+              </button>
+            </div>
+          )}
         </Popover.Content>
       </Popover.Portal>
     </Popover.Root>

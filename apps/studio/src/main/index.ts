@@ -1,5 +1,5 @@
 import { app, BrowserWindow, Menu, nativeTheme, net, protocol, shell, type MenuItemConstructorOptions } from 'electron'
-import { existsSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { extname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -10,7 +10,7 @@ import { AgentDetection, agentEnv, resolveBinary } from './agents/detect'
 import { ArtifactStore } from './artifacts'
 import { McpPool, migrateConnectors, syncConnectors } from './connectors'
 import { safeJoin } from './files'
-import { runner, syncHumanizer, type HumanizerCache } from './humanizer'
+import { hasHumanizer, runner, syncHumanizer, type HumanizerCache } from './humanizer'
 import type { Fetcher } from './registry'
 import { connectorLedger, workspaceHandlers } from './handlers/workspace'
 import { researchHandlers } from './handlers/research'
@@ -19,7 +19,7 @@ import { sessionEventPush } from './session-push'
 import { bounded } from './agents/supervisor'
 import { ReviewManager } from './reviews'
 import { ADAPTERS, SessionManager } from './sessions'
-import { Store } from './store'
+import { readJson, Store, writeAtomic } from './store'
 import { refreshSearchServer } from './updates'
 
 const isDev = !app.isPackaged && Boolean(process.env.ELECTRON_RENDERER_URL)
@@ -75,7 +75,33 @@ const mcp = new McpPool(agentEnv)
 /** Registry lookups go through Chromium's network stack, so system proxies apply; none may hang. */
 const registryFetch: Fetcher = (url, init) => net.fetch(url, { ...init, signal: AbortSignal.timeout(20_000) })
 let win: BrowserWindow | null = null
-const detection = new AgentDetection(ADAPTERS, () => settings)
+let detection: AgentDetection
+
+interface BgSyncState {
+  searchRefreshedAt?: number
+  searchFailedAt?: number
+  humanizerCheckedAt?: Record<string, number>
+}
+
+const SEARCH_REFRESH_OK_MS = 24 * 60 * 60_000
+const SEARCH_REFRESH_FAIL_MS = 6 * 60 * 60_000
+const HUMANIZER_CHECK_MS = 12 * 60 * 60_000
+
+function bgSyncPath(): string {
+  return join(app.getPath('userData'), 'studio', 'bg-sync.json')
+}
+
+function readBgSync(): BgSyncState {
+  return readJson<BgSyncState>(bgSyncPath(), {})
+}
+
+function writeBgSync(next: BgSyncState): void {
+  try {
+    writeAtomic(bgSyncPath(), JSON.stringify(next))
+  } catch {
+    // Non-fatal cooldown cache write.
+  }
+}
 
 function push<K extends keyof StudioPushes>(channel: K, payload: StudioPushes[K]): void {
   if (win && !win.isDestroyed()) win.webContents.send(channel, payload)
@@ -93,10 +119,15 @@ const humanizerCache: HumanizerCache = {}
  * Give a kit project the humanizer for its three agents, or update it, in the background and one
  * project at a time (the Claude marketplace step clones a repository). Failures only skip the project.
  */
-function ensureHumanizer(project: Project): void {
+function ensureHumanizer(project: Project, force = false): void {
   if (!settings.installHumanizer || !existsSync(project.path)) return
   humanizerQueue = humanizerQueue.then(async () => {
     if (quitting) return
+    if (!force && hasHumanizer(project.path)) {
+      const bg = readBgSync()
+      const last = bg.humanizerCheckedAt?.[project.path] ?? 0
+      if (Date.now() - last < HUMANIZER_CHECK_MS) return
+    }
     const env = await agentEnv()
     if (quitting) return
     const result = await syncHumanizer(project.path, {
@@ -106,6 +137,13 @@ function ensureHumanizer(project: Project): void {
       cache: humanizerCache
     })
     if (result.error) console.warn(`humanizer for ${project.path}: ${result.error}`)
+    else {
+      const bg = readBgSync()
+      writeBgSync({
+        ...bg,
+        humanizerCheckedAt: { ...(bg.humanizerCheckedAt ?? {}), [project.path]: Date.now() }
+      })
+    }
     if (result.claude !== 'present' || result.skill !== 'present') push('files:changed', { projectId: project.id })
   }).catch((err) => console.warn('humanizer install failed', err))
 }
@@ -208,7 +246,14 @@ function createWindow(): void {
       spellcheck: false
     }
   })
-  win.once('ready-to-show', () => win?.show())
+  const showSafety = setTimeout(() => {
+    if (win && !win.isDestroyed() && !win.isVisible()) win.show()
+  }, 4000)
+  win.once('ready-to-show', () => {
+    clearTimeout(showSafety)
+    win?.show()
+  })
+  win.once('closed', () => clearTimeout(showSafety))
   // Windows logoff and shutdown skip before-quit: stop the agents and save state here instead.
   win.on('session-end', () => {
     killAllAgents()
@@ -238,7 +283,7 @@ const MIME: Record<string, string> = {
 function registerFileProtocol(): void {
   // studio-file://project/<projectId>/<relative path>
   // studio-file://artifact/<projectId>/<artifactId>/<version>  (a stored version's bytes)
-  protocol.handle('studio-file', (request) => {
+  protocol.handle('studio-file', async (request) => {
     try {
       const url = new URL(request.url)
       const [projectId, ...parts] = url.pathname.replace(/^\/+/, '').split('/')
@@ -254,7 +299,14 @@ function registerFileProtocol(): void {
       if (url.host !== 'project') return new Response('Not found', { status: 404 })
       // safeJoin resolves links, so a link in the project cannot serve a file outside it.
       const abs = safeJoin(project.path, parts.map(decodeURIComponent).join('/'))
-      return net.fetch(pathToFileURL(abs).toString())
+      let isFile = false
+      try {
+        isFile = statSync(abs).isFile()
+      } catch {
+        isFile = false
+      }
+      if (!isFile) return new Response('Not found', { status: 404 })
+      return await net.fetch(pathToFileURL(abs).toString())
     } catch {
       return new Response('Forbidden', { status: 403 })
     }
@@ -265,6 +317,7 @@ app.whenReady().then(() => {
   // Packaged builds carry the icon in the bundle; unpackaged runs would show Electron's.
   if (!app.isPackaged) app.dock?.setIcon(join(app.getAppPath(), 'build/icon.png'))
   store = new Store(join(app.getPath('userData'), 'studio'))
+  detection = new AgentDetection(ADAPTERS, () => settings, join(app.getPath('userData'), 'studio', 'agents-cache.json'))
   registerFileProtocol()
   settings = store.loadSettings(defaultSettings())
   const legacy = settings as Settings & { enableSearchMcp?: boolean }
@@ -312,12 +365,34 @@ app.whenReady().then(() => {
     setImmediate(reconcileNext)
   }
   win?.once('ready-to-show', () => setImmediate(reconcileNext))
-  // Kit projects get the humanizer, or a newer version of it, unless it is switched off.
-  for (const p of store.projects.filter((p) => p.kitInstalled)) ensureHumanizer(p)
-  void agentEnv()
-    .then((env) => refreshSearchServer(settings.connectors, runner(env), homedir()))
-    .then((outcome) => outcome === 'failed' && console.warn('could not refresh free-search-mcp'))
-    .catch((err) => console.warn('free-search-mcp refresh failed', err))
+  // Defer background network/subprocess sync until after first paint so startup stays snappy.
+  const runBgSync = (): void => {
+    if (quitting) return
+    for (const p of store.projects.filter((p) => p.kitInstalled)) ensureHumanizer(p)
+    const bg = readBgSync()
+    const now = Date.now()
+    const okCool = bg.searchRefreshedAt && now - bg.searchRefreshedAt < SEARCH_REFRESH_OK_MS
+    const failCool = bg.searchFailedAt && now - bg.searchFailedAt < SEARCH_REFRESH_FAIL_MS
+    if (!okCool && !failCool) {
+      void agentEnv()
+        .then((env) => refreshSearchServer(settings.connectors, runner(env), homedir()))
+        .then((outcome) => {
+          const cur = readBgSync()
+          if (outcome === 'refreshed') writeBgSync({ ...cur, searchRefreshedAt: Date.now(), searchFailedAt: undefined })
+          else if (outcome === 'failed') {
+            writeBgSync({ ...cur, searchFailedAt: Date.now() })
+            console.warn('could not refresh free-search-mcp')
+          }
+        })
+        .catch((err) => console.warn('free-search-mcp refresh failed', err))
+    }
+  }
+  const scheduleBg = (): void => {
+    const t = setTimeout(runBgSync, 4500)
+    t.unref()
+  }
+  if (win) win.once('ready-to-show', scheduleBg)
+  else scheduleBg()
   app.on('activate', () => {
     if (!BrowserWindow.getAllWindows().length) createWindow()
   })

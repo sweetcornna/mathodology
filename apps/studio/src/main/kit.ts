@@ -88,7 +88,13 @@ function listDir(path: string): string[] {
   }
 }
 
-export function readKit(root: string): KitInfo {
+const kitCache = new Map<string, KitInfo>()
+
+export function readKit(root: string, opts?: { cache?: boolean }): KitInfo {
+  if (opts?.cache) {
+    const hit = kitCache.get(root)
+    if (hit) return hit
+  }
   const skills = CONTEST_SKILLS.filter((name) => existsSync(join(root, '.claude/skills', name, 'SKILL.md'))).map(
     (name) => {
       const meta = frontmatter(readFileSync(join(root, '.claude/skills', name, 'SKILL.md'), 'utf8'))
@@ -102,7 +108,9 @@ export function readKit(root: string): KitInfo {
       return { name: meta.name ?? f.replace(/\.md$/, ''), description: meta.description ?? '' }
     })
   const workflows = listDir(join(root, '.claude/workflows')).filter((f) => f.endsWith('.md'))
-  return { source: root, skills, roles, workflows }
+  const info: KitInfo = { source: root, skills, roles, workflows }
+  if (opts?.cache) kitCache.set(root, info)
+  return info
 }
 
 export const CONTEST_ARTIFACT_RULE =

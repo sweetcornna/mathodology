@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
+import { readdir, readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { AgentAccount, ModelInfo, PermissionMode } from '@shared/types'
@@ -216,11 +217,9 @@ async function inspectGemini(binary: string): Promise<AgentInspection> {
     const pkg = geminiPackageDir(binary)
     if (!pkg) return { models: [], account }
     const bundle = join(pkg, 'bundle')
-    const source = readdirSync(bundle)
-      .filter((f) => f.endsWith('.js'))
-      .map((f) => readFileSync(join(bundle, f), 'utf8'))
-      .join('\n')
-    const models = geminiModelsFromSource(source)
+    const files = (await readdir(bundle)).filter((f) => f.endsWith('.js'))
+    const parts = await Promise.all(files.map((f) => readFile(join(bundle, f), 'utf8')))
+    const models = geminiModelsFromSource(parts.join('\n'))
     return { models: models.length ? [{ id: '', label: 'Default', model: 'gemini' }, ...models] : [], account }
   } catch {
     return { models: [], account }
@@ -247,7 +246,7 @@ export const geminiAdapter: AgentAdapter = {
   start(req: TurnRequest, sink: TurnSink): Turn {
     const parser = new GeminiStreamParser(sink)
     let needsSignIn = false
-    const { child, exited, kill } = spawnLines(req.binary, geminiArgs(req), req.cwd, req.env, (l) => parser.line(l))
+    const { child, started: admitted, exited, kill, stop } = spawnLines(req.binary, geminiArgs(req), req.cwd, req.env, (l) => parser.line(l))
     // The sign-in question ends without a newline, so watch raw output rather than lines.
     child.stdout.on('data', (chunk: string) => {
       if (needsSignIn || chunk.trimStart().startsWith('{') || !SIGN_IN_PROMPT.test(chunk)) return
@@ -281,9 +280,10 @@ export const geminiAdapter: AgentAdapter = {
       interrupt() {
         interrupted = true
         kill('SIGINT')
-        setTimeout(() => child.exitCode === null && kill('SIGKILL'), 5000)
+        stop(0, 5000)
       },
       respondPermission() {},
+      admitted,
       done
     }
   }

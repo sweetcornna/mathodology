@@ -1,5 +1,5 @@
 import { ExternalLink, FolderOpen } from 'lucide-react'
-import type { PermissionMode } from '@shared/types'
+import type { AgentSettings, PermissionMode } from '@shared/types'
 import { PERMISSION_MODES } from '@shared/ipc'
 import { api, mod } from '../../lib/api'
 import { useT, type MessageKey } from '../../lib/i18n'
@@ -13,6 +13,19 @@ export function GeneralSection() {
   const s = useStudio((x) => x.settings)!
   const agents = useStudio((x) => x.agents)
   const save = useStudio((x) => x.saveSettings)
+  const updateAgentSettings = useStudio((x) => x.updateAgentSettings)
+  const activeAgent = agents.find((a) => a.id === s.defaultAgent)
+  const models = activeAgent?.models ?? []
+  const currentModel = s.agents[s.defaultAgent]?.defaultModel ?? ''
+  const setDefaultModel = (defaultModel: string): void => {
+    const cur: AgentSettings = s.agents[s.defaultAgent] ?? {
+      binaryPath: '',
+      defaultModel: '',
+      extraArgs: '',
+      env: ''
+    }
+    void updateAgentSettings(s.defaultAgent, { ...cur, defaultModel })
+  }
   return (
     <Section title={t('settings.general')}>
       <Row label={t('settings.language')}>
@@ -44,6 +57,33 @@ export function GeneralSection() {
           options={agents.filter((a) => a.available || a.id === s.defaultAgent).map((a) => ({ value: a.id, label: a.name }))}
         />
       </Row>
+      {models.length > 0 && (
+        <Row label={t('settings.defaultModel')}>
+          <select
+            className="field h-8 w-auto min-w-[160px] max-w-[260px]"
+            value={currentModel}
+            onChange={(e) => setDefaultModel(e.target.value)}
+            aria-label={t('settings.defaultModel')}
+          >
+            {[...new Set(models.map((m) => m.group ?? ''))].map((group) => {
+              const options = models
+                .filter((m) => (m.group ?? '') === group)
+                .map((m) => (
+                  <option key={`${group}:${m.id || 'default'}`} value={m.id}>
+                    {m.id ? m.label : t('composer.default')}
+                  </option>
+                ))
+              return group ? (
+                <optgroup key={group} label={group}>
+                  {options}
+                </optgroup>
+              ) : (
+                options
+              )
+            })}
+          </select>
+        </Row>
+      )}
       <Row label={t('settings.defaultMode')}>
         <Select<PermissionMode>
           value={s.defaultPermissionMode}
@@ -140,7 +180,7 @@ export function ShortcutsSection() {
     ['shortcut.newProject', `${mod}⇧N`],
     ['shortcut.palette', `${mod}K`],
     ['shortcut.settings', `${mod},`],
-    ['shortcut.sidebar', `${mod}⇧S`],
+    ['shortcut.sidebar', `${mod}B`],
     ['shortcut.pane', `${mod}\\`],
     ['shortcut.stop', 'Esc']
   ]

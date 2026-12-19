@@ -37,7 +37,13 @@ export class McpPool {
     const connect = async (): Promise<Client> => {
       const transport = c.url ? new StreamableHTTPClientTransport(new URL(c.url)) : await this.stdio(c)
       if (closed) throw new Error('MCP connection closed')
-      await bounded(client.connect(transport, { timeout: 30_000 }), 30_000)
+      try {
+        await bounded(client.connect(transport, { timeout: 30_000 }), 30_000)
+      } catch (err) {
+        const stderr = transport instanceof McpStdio ? transport.lastStderr() : ''
+        if (stderr) throw new Error(`${(err as Error).message}\n${stderr}`)
+        throw err
+      }
       return client
     }
     // Install the cache entry before connect can invoke onclose.

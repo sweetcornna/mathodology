@@ -21,12 +21,36 @@ export function researchHandlers(deps: {
   mcp: McpPool; registryFetch: Fetcher; kitRoot: string; getSettings(): Settings; push: StudioPush
 }) {
   const { store, sessions, reviews, artifacts, mcp, registryFetch, kitRoot, getSettings, push } = deps
+  const scanTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  const scanning = new Set<string>()
+  const scheduleScan = (projectId: string): void => {
+    if (scanning.has(projectId) || scanTimers.has(projectId)) return
+    const timer = setTimeout(() => {
+      scanTimers.delete(projectId)
+      const project = store.project(projectId)
+      if (!project || !existsSync(project.path) || sessions.projectBusy(projectId)) return
+      scanning.add(projectId)
+      const before = artifacts.list(projectId).map((a) => `${a.id}:${a.versions.length}:${a.missing ? 1 : 0}`).join('|')
+      void Promise.resolve(artifacts.captureAvailable(project, 'scan', () => ({ origin: 'external' })))
+        .then((found) => {
+          const after = artifacts.list(projectId).map((a) => `${a.id}:${a.versions.length}:${a.missing ? 1 : 0}`).join('|')
+          if (found.length || after !== before) push('artifacts:changed', { projectId })
+        })
+        .catch((err) => console.warn('background artifact scan failed', err))
+        .finally(() => {
+          scanning.delete(projectId)
+        })
+    }, 250)
+    timer.unref?.()
+    scanTimers.set(projectId, timer)
+  }
   return {
-    'artifacts:list': async (projectId) => {
+    'artifacts:list': (projectId) => {
       const project = store.project(projectId)
       if (!project) return []
+      // Return the cached index immediately so startup/switching never blocks on a 4,000-file walk.
       // While a turn runs, new files are left for the turn's own scan to attribute.
-      if (existsSync(project.path) && !sessions.projectBusy(projectId)) await artifacts.captureAvailable(project, 'scan', () => ({ origin: 'external' }))
+      if (existsSync(project.path) && !sessions.projectBusy(projectId)) scheduleScan(projectId)
       return artifacts.list(projectId)
     },
     'artifacts:read': (projectId, artifactId, v) => {

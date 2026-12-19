@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import type { FindingSeverity, FindingStatus, Project, Review, ReviewFinding, Session, SessionEvent, Settings } from '@shared/types'
-import type { Turn } from './agents/base'
+import { pick, type Turn } from './agents/base'
 import { agentEnv, agentSettings, envFor, resolveBinary } from './agents/detect'
 import { traceCitations, traceSummary } from './citetrace'
 import type { Fetcher } from './refcheck'
@@ -23,9 +23,9 @@ function oneLine(text: string, max: number): string {
 
 /** What a tool call did, in one line: the command for shells, the path for file tools. */
 function callLine(call: Extract<SessionEvent, { kind: 'tool.call' }>): string {
-  const input = (call.input ?? {}) as Record<string, unknown>
-  if (typeof input.command === 'string') return `${call.name} \`${oneLine(input.command, 400)}\``
-  const path = ['file_path', 'path', 'notebook_path', 'absolute_path'].map((k) => input[k]).find((v) => typeof v === 'string')
+  const command = pick(call.input, 'command', 'command_line', 'cmd')
+  if (typeof command === 'string') return `${call.name} \`${oneLine(command, 400)}\``
+  const path = pick(call.input, 'file_path', 'path', 'notebook_path', 'absolute_path', 'target_file', 'filename')
   if (typeof path === 'string') return `${call.name} ${path}`
   if (call.changes?.length) return `${call.name} ${call.changes.map((c) => `${c.kind} ${c.path}`).join(', ')}`
   return `${call.name} ${oneLine(call.title || JSON.stringify(call.input ?? {}), 300)}`

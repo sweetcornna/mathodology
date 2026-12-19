@@ -109,6 +109,7 @@ function Header() {
   const paneTab = useStudio((s) => s.paneTab)
   const togglePane = useStudio((s) => s.togglePane)
   const newSession = useStudio((s) => s.newSession)
+  const setDialog = useStudio((s) => s.setDialog)
   const hasProject = useStudio((s) => Boolean(s.activeProjectId))
 
   return (
@@ -121,7 +122,7 @@ function Header() {
             </button>
           </Tip>
           <Tip label={`${t('nav.newSession')}  ${mod}N`}>
-            <button className="icon-btn" onClick={newSession} aria-label={t('nav.newSession')}>
+            <button className="icon-btn" onClick={() => (hasProject ? newSession() : setDialog('new-project'))} aria-label={t('nav.newSession')}>
               <Plus size={16} />
             </button>
           </Tip>
