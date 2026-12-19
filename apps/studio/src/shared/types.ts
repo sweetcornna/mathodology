@@ -193,6 +193,8 @@ export type SessionEventBody =
       ok: boolean
       durationMs?: number
       usage?: Partial<Usage>
+      /** Raw cumulative counter reported by agents with cumulative usage; `usage` holds the per-turn delta. */
+      cumulativeUsage?: Partial<Usage>
       summary?: string
     }
   | {

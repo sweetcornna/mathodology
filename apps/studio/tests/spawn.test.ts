@@ -75,7 +75,8 @@ describe('agent processes', () => {
   }, 15_000)
 
   it('survives a CLI that exits before reading a large prompt', async () => {
-    const spawned = spawnLines('/bin/sh', ['-c', 'exit 3'], tmpdir(), process.env, () => undefined)
+    // Node itself rather than /bin/sh: the test has to run on Windows too.
+    const spawned = spawnLines(process.execPath, ['-e', 'process.exit(3)'], tmpdir(), process.env, () => undefined)
     // As the Claude adapter does right after spawning. The CLI never reads it, so the write fails
     // with EPIPE, which without a stdin error handler is an uncaught exception.
     spawned.child.stdin.write('x'.repeat(4_000_000))

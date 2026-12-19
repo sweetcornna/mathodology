@@ -1,25 +1,60 @@
 import { createContext, memo, useContext, useEffect, useMemo, useState, type ComponentProps } from 'react'
-import ReactMarkdown from 'react-markdown'
+import ReactMarkdown, { defaultUrlTransform } from 'react-markdown'
 import rehypeKatex from 'rehype-katex'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
 import { api } from '../lib/api'
+import { projectRelFromFileUrl } from '../lib/fileUrl'
 import { getCachedHighlight, highlight } from '../lib/highlight'
 import { useT } from '../lib/i18n'
+import { openPath } from '../lib/open'
 import { useStudio } from '../store'
 import { CopyButton } from './CopyButton'
 
 const StreamingOpenCodeContext = createContext<string | null>(null)
 
+/** Keep file:// links emitted by agents (such as Antigravity CLI) clickable alongside standard URLs. */
+function urlTransform(url: string): string {
+  if (/^file:\/\//i.test(url)) return url
+  return defaultUrlTransform(url)
+}
+
 /**
  * Agents often write \( \) and \[ \] delimiters, and $$...$$ on one line; remark-math only
- * understands dollars and treats single-line $$ as inline math.
+ * understands dollars and treats single-line $$ as inline math. Fenced code blocks are skipped.
  */
 function normalizeMath(src: string): string {
-  return src
-    .replace(/^[ \t]*\$\$([^\n$]+?)\$\$[ \t]*$/gm, (_m, body: string) => `$$\n${body.trim()}\n$$`)
-    .replace(/\\\[([\s\S]+?)\\\]/g, (_m, body: string) => `\n$$\n${body.trim()}\n$$\n`)
-    .replace(/\\\(([\s\S]+?)\\\)/g, (_m, body: string) => `$${body.trim()}$`)
+  const lines = src.split('\n')
+  const out: string[] = []
+  let fence: { char: string; len: number } | null = null
+  let buf: string[] = []
+  const flush = (): void => {
+    if (!buf.length) return
+    const chunk = buf.join('\n')
+      .replace(/^[ \t]*\$\$([^\n$]+?)\$\$[ \t]*$/gm, (_m, body: string) => `$$\n${body.trim()}\n$$`)
+      .replace(/\\\[([\s\S]+?)\\\]/g, (_m, body: string) => `\n$$\n${body.trim()}\n$$\n`)
+      .replace(/\\\(([\s\S]+?)\\\)/g, (_m, body: string) => `$${body.trim()}$`)
+    out.push(chunk)
+    buf = []
+  }
+  for (const line of lines) {
+    if (!fence) {
+      const m = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/.exec(line)
+      if (m && !(m[1][0] === '`' && m[2].includes('`'))) {
+        flush()
+        fence = { char: m[1][0], len: m[1].length }
+        out.push(line)
+      } else {
+        buf.push(line)
+      }
+    } else {
+      out.push(line)
+      const close = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(line)
+      if (close && close[1][0] === fence.char && close[1].length >= fence.len) fence = null
+    }
+  }
+  flush()
+  return out.join('\n')
 }
 
 /** Return the raw body of an unclosed trailing code fence while streaming, or null if all fences are closed. */
@@ -115,7 +150,18 @@ const components: ComponentProps<typeof ReactMarkdown>['components'] = {
       href={href}
       onClick={(e) => {
         e.preventDefault()
-        if (href) void api.call('shell:openExternal', href)
+        if (!href) return
+        if (/^file:\/\//i.test(href)) {
+          const st = useStudio.getState()
+          const project = st.projects.find((p) => p.id === st.activeProjectId)
+          const resolved = projectRelFromFileUrl(href, project?.path, api.platform)
+          if (resolved?.rel) st.openPreview(resolved.rel)
+          else if (resolved?.abs) openPath(resolved.abs)
+          return
+        }
+        if (/^(https?:|mailto:)/i.test(href)) {
+          void api.call('shell:openExternal', href).catch(() => undefined)
+        }
       }}
     >
       {children}
@@ -137,6 +183,7 @@ export const Markdown = memo(function Markdown({ text, className, streaming }: {
         <ReactMarkdown
           remarkPlugins={[remarkGfm, remarkMath]}
           rehypePlugins={[[rehypeKatex, { throwOnError: false, strict: 'ignore' }]]}
+          urlTransform={urlTransform}
           components={components}
         >
           {normalized}

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import type { ModelInfo, PermissionMode } from '@shared/types'
+import type { ModelInfo, PermissionMode, TodoItem } from '@shared/types'
 import {
   classifyTool,
   parseJson,
@@ -54,7 +54,10 @@ export class AgyStreamParser {
   private turnId = randomUUID()
   private tools = new Set<number>()
 
-  constructor(private readonly sink: TurnSink) {}
+  constructor(
+    private readonly sink: TurnSink,
+    private readonly startedAt?: number
+  ) {}
 
   line(raw: string): void {
     const msg = parseJson(raw)
@@ -122,6 +125,20 @@ export class AgyStreamParser {
             title: toolTitle(name, info.parameters),
             input: info.parameters
           })
+          if (name === 'update_steps') {
+            const steps = ((info.parameters ?? {}) as Json).steps
+            if (Array.isArray(steps)) {
+              this.sink.emit({
+                kind: 'todo.update',
+                items: steps.map((item): TodoItem => {
+                  const s = (item ?? {}) as Json
+                  const raw = String(s.status ?? '')
+                  const status: TodoItem['status'] = raw === 'done' || raw === 'completed' ? 'completed' : raw === 'in_progress' ? 'in_progress' : 'pending'
+                  return { content: String(s.title ?? s.content ?? ''), status }
+                })
+              })
+            }
+          }
         }
         if (state === 'DONE' || state === 'ERROR') {
           const error = (info.error ?? {}) as Json
@@ -163,10 +180,11 @@ export class AgyStreamParser {
       })
     }
     const u = (r.usage ?? {}) as Json
+    const elapsed = this.startedAt !== undefined ? Math.max(1, Date.now() - this.startedAt) : Number(r.duration_seconds ?? 0) * 1000 || undefined
     this.sink.emit({
       kind: 'turn.completed',
       ok,
-      durationMs: Number(r.duration_seconds ?? 0) * 1000 || undefined,
+      durationMs: elapsed,
       usage: {
         inputTokens: Number(u.input_tokens ?? 0),
         outputTokens: Number(u.output_tokens ?? 0) + Number(u.thinking_tokens ?? 0),
@@ -199,11 +217,12 @@ export const agyAdapter: AgentAdapter = {
   route: 'stream-json',
   supportsApproval: false,
   supportsResume: true,
+  cumulativeUsage: true,
   versionArgs: ['--version'],
   models: [{ id: '', label: 'Default', model: 'gemini' }],
   inspect: inspectAgy,
   start(req: TurnRequest, sink: TurnSink): Turn {
-    const parser = new AgyStreamParser(sink)
+    const parser = new AgyStreamParser(sink, Date.now())
     let signInNoticed = false
     const { child, started: admitted, exited, kill, stop } = spawnLines(req.binary, agyArgs(req), req.cwd, req.env, (l) => parser.line(l))
     child.stderr.on('data', (d: string) => {
