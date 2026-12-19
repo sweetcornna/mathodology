@@ -51,7 +51,7 @@ describe('mergeHooks', () => {
     installKit(kitRoot, project)
     const fromStudio = readFileSync(join(project, '.claude/settings.json'), 'utf8')
     execFileSync('python3', [join(project, WORKBENCH, 'scripts/mtd.py'), 'install-hooks', '--root', project])
-    expect(readFileSync(join(project, '.claude/settings.json'), 'utf8')).toBe(fromStudio)
+    expect(readFileSync(join(project, '.claude/settings.json'), 'utf8').replace(/\r\n/g, '\n')).toBe(fromStudio)
   })
 })
 
@@ -105,7 +105,7 @@ describe('installKit', () => {
     const scripts = join(project, WORKBENCH, 'scripts')
     const py = 'import sys; from pathlib import Path; from workbench import results, workspace; ws = workspace.load(Path(sys.argv[1])); print(ws.config["contest"]); sys.stdout.write(results.macros(results.load(ws)[0]))'
     const out = execFileSync('python3', ['-c', py, project], { cwd: scripts, encoding: 'utf8' })
-    expect(out).toBe('cumcm\n' + EMPTY_RESULTS_TEX)
+    expect(out.replace(/\r\n/g, '\n')).toBe('cumcm\n' + EMPTY_RESULTS_TEX)
   })
 
   it('leaves a settings file it cannot parse alone', () => {

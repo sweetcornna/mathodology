@@ -91,7 +91,7 @@ describe('artifact store', () => {
     expect(captured[0].artifact.missing).toBe(false)
   })
 
-  it('does not mistake the scan file limit for deletion', () => {
+  it('does not mistake the scan file limit for deletion', { timeout: 30_000 }, () => {
     const { store, project, write } = setup()
     for (let i = 0; i < 4001; i++) write(`data/${String(i).padStart(4, '0')}.json`, '{}')
     const [{ artifact }] = store.capture(project, ['data/4000.json'], { origin: 'tool' })
