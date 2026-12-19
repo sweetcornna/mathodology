@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto'
+import { delimiter, isAbsolute, resolve } from 'node:path'
 import { REDACTED_ANSWER } from '@shared/types'
 import type { Connector, FileChange, ModelInfo, PermissionMode, SessionEventBody, TodoItem, ToolKind } from '@shared/types'
 import { acpFormQuestion, acpLegacyChoiceQuestion, CANCEL_PERMISSION, cursorUserQuestion, qwenUserQuestion, type AcpQuestionPrompt } from './acp-questions'
+import { whichSync } from './detect'
 import {
   classifyTool,
   parseJson,
@@ -226,11 +228,40 @@ export function autoDecision(perm: PermissionMode, kind: string | undefined): bo
   return undefined
 }
 
-/** Studio's MCP connectors in ACP's `McpServer` shape. Remote servers only for agents that take HTTP. */
-export function acpMcpServers(connectors: Connector[] | undefined, http: boolean): Json[] {
+function lookupEnv(env: NodeJS.ProcessEnv, extra: Record<string, string> | undefined, cwd: string): NodeJS.ProcessEnv {
+  const variable = (name: string) => {
+    for (const source of [extra, env]) {
+      if (!source) continue
+      const key = process.platform === 'win32' ? Object.keys(source).find(k => k.toUpperCase() === name) : name
+      if (key && source[key] !== undefined) return source[key]
+    }
+  }
+  const PATH = variable('PATH')?.split(delimiter).filter(Boolean).map(dir =>
+    resolve(cwd, process.platform === 'win32' ? dir.replace(/^"(.*)"$/, '$1') : dir)
+  ).join(delimiter)
+  return { PATH, PATHEXT: variable('PATHEXT') }
+}
+
+/**
+ * Studio's MCP connectors in ACP's `McpServer` shape. Remote servers only for agents that take HTTP.
+ * ACP agents such as DeepSeek Harness require the stdio command to be an absolute path, so bare
+ * names are resolved on Studio's PATH and relative paths against the session's working directory.
+ */
+export function acpMcpServers(
+  connectors: Connector[] | undefined,
+  http: boolean,
+  env: NodeJS.ProcessEnv = process.env,
+  cwd: string = process.cwd()
+): Json[] {
   return (connectors ?? []).flatMap((c): Json[] => {
     if (c.command) {
-      return [{ name: c.id, command: c.command, args: c.args ?? [], env: Object.entries(c.env ?? {}).map(([name, value]) => ({ name, value })) }]
+      const mergedEnv = lookupEnv(env, c.env, cwd)
+      const command = isAbsolute(c.command)
+        ? c.command
+        : /[\\/]/.test(c.command)
+          ? resolve(cwd, c.command)
+          : whichSync(c.command, mergedEnv) ?? c.command
+      return [{ name: c.id, command, args: c.args ?? [], env: Object.entries(c.env ?? {}).map(([name, value]) => ({ name, value })) }]
     }
     if (c.url && http) return [{ type: 'http', name: c.id, url: c.url, headers: [] }]
     return []
@@ -455,7 +486,7 @@ export function acpAdapter(spec: { id: string; name: string; bins: string[]; acp
         const caps = (init.agentCapabilities ?? {}) as Json
         const mcp = (caps.mcpCapabilities ?? {}) as Json
         const sessionCaps = (caps.sessionCapabilities ?? {}) as Json
-        const mcpServers = acpMcpServers(req.mcpServers, Boolean(mcp.http))
+        const mcpServers = acpMcpServers(req.mcpServers, Boolean(mcp.http), req.env, req.cwd)
         const base = { cwd: req.cwd, mcpServers }
 
         let session: Json | null = null

@@ -514,3 +514,156 @@ it('leaves versions captured by overlapping project turns unattributed', async (
   expect(store.events(session.id).some((event) => event.kind === 'artifact.version')).toBe(false)
   store.flush()
 })
+
+it('attributes capitalized Path tool calls per-tool and deduplicates cumulative usage on resumed turns', async () => {
+  const turns: { sink: TurnSink; end(): void }[] = []
+  ADAPTERS.claude = {
+    ...ADAPTERS.claude,
+    cumulativeUsage: true,
+    start(_req, sink) {
+      let end!: () => void
+      const done = new Promise<void>((resolve) => { end = resolve })
+      turns.push({ sink, end })
+      return { done, interrupt() {}, respondPermission() {} }
+    }
+  }
+  const { data, project, store, manager, session } = setup()
+  await manager.send({ sessionId: session.id, text: 'turn 1', attachments: [] })
+  const outPath = join(project.path, 'model.py')
+  turns[0].sink.nativeSession('conv-1')
+  turns[0].sink.emit({ kind: 'tool.call', callId: 'w1', name: 'write_file', toolKind: 'write', title: 'model.py', input: { Path: outPath } })
+  writeFileSync(outPath, 'print(1)\n')
+  turns[0].sink.emit({ kind: 'tool.result', callId: 'w1', output: 'Created file.', isError: false })
+  turns[0].sink.emit({ kind: 'turn.completed', ok: true, usage: { inputTokens: 100, outputTokens: 20, cacheReadTokens: 10 } })
+  turns[0].end()
+  await vi.waitFor(() => expect(manager.isRunning(session.id)).toBe(false))
+
+  const [artifact] = new ArtifactStore(join(data, 'artifacts')).list(project.id)
+  expect(artifact.rel).toBe('model.py')
+  expect(artifact.versions[0]).toMatchObject({ origin: 'tool', tool: 'write_file', callId: 'w1', sessionId: session.id })
+  expect(store.session(session.id)?.usage).toEqual({ inputTokens: 100, outputTokens: 20, cacheReadTokens: 10, costUsd: 0 })
+
+  // Second resumed turn reports cumulative totals (150, 35, 40) rather than incremental deltas.
+  await manager.send({ sessionId: session.id, text: 'turn 2', attachments: [] })
+  turns[1].sink.emit({ kind: 'turn.completed', ok: true, usage: { inputTokens: 150, outputTokens: 35, cacheReadTokens: 40 } })
+  turns[1].end()
+  await vi.waitFor(() => expect(manager.isRunning(session.id)).toBe(false))
+  expect(store.session(session.id)?.usage).toEqual({ inputTokens: 150, outputTokens: 35, cacheReadTokens: 40, costUsd: 0 })
+  store.flush()
+})
+
+it('reconstructs cumulative usage baseline per native conversation after agent switch and restart', async () => {
+  const turns: { sink: TurnSink; end(): void }[] = []
+  ADAPTERS.claude = {
+    ...ADAPTERS.claude,
+    cumulativeUsage: false,
+    start(_req, sink) {
+      let end!: () => void
+      const done = new Promise<void>((resolve) => { end = resolve })
+      turns.push({ sink, end })
+      return { done, interrupt() {}, respondPermission() {} }
+    }
+  }
+  const origAgy = ADAPTERS.agy
+  ADAPTERS.agy = {
+    ...ADAPTERS.agy,
+    cumulativeUsage: true,
+    start(_req, sink) {
+      let end!: () => void
+      const done = new Promise<void>((resolve) => { end = resolve })
+      turns.push({ sink, end })
+      return { done, interrupt() {}, respondPermission() {} }
+    }
+  }
+  try {
+    const { data, store, manager, session } = setup()
+    // Turn 1 on claude: 1000 input tokens
+    await manager.send({ sessionId: session.id, text: 'turn 1', attachments: [] })
+    turns[0].sink.emit({ kind: 'session.started', agent: 'claude', nativeSessionId: 'c-1', cwd: '' })
+    turns[0].sink.nativeSession('c-1')
+    turns[0].sink.emit({ kind: 'turn.completed', ok: true, usage: { inputTokens: 1000, outputTokens: 50, cacheReadTokens: 0 } })
+    turns[0].end()
+    await vi.waitFor(() => expect(manager.isRunning(session.id)).toBe(false))
+
+    // Switch session to agy, Turn 2: 100 input tokens (total session usage becomes 1100)
+    manager.update(session.id, { agent: 'agy' })
+    await manager.send({ sessionId: session.id, text: 'turn 2', attachments: [] })
+    turns[1].sink.emit({ kind: 'session.started', agent: 'agy', nativeSessionId: 'a-1', cwd: '' })
+    turns[1].sink.nativeSession('a-1')
+    turns[1].sink.emit({ kind: 'turn.completed', ok: true, usage: { inputTokens: 100, outputTokens: 10, cacheReadTokens: 0 } })
+    turns[1].end()
+    await vi.waitFor(() => expect(manager.isRunning(session.id)).toBe(false))
+    expect(store.session(session.id)?.usage.inputTokens).toBe(1100)
+    store.flush()
+
+    // Simulate Studio restart: fresh Store + fresh SessionManager (empty in-memory cumulativeUsage map)
+    const reopenedStore = new Store(data)
+    const reopenedSettings = { agents: { agy: { binaryPath: '', defaultModel: '', extraArgs: '', env: '' } }, connectors: [] } as unknown as Settings
+    const reopenedManager = new SessionManager(reopenedStore, new ArtifactStore(join(data, 'artifacts')), () => reopenedSettings, {
+      event: () => undefined,
+      changed: () => undefined,
+      filesChanged: () => undefined,
+      artifactsChanged: () => undefined
+    })
+    await reopenedManager.send({ sessionId: session.id, text: 'turn 3', attachments: [] })
+    turns[2].sink.emit({ kind: 'session.started', agent: 'agy', nativeSessionId: 'a-1', cwd: '' })
+    turns[2].sink.emit({ kind: 'turn.completed', ok: true, usage: { inputTokens: 150, outputTokens: 25, cacheReadTokens: 0 } })
+    turns[2].end()
+    await vi.waitFor(() => expect(reopenedManager.isRunning(session.id)).toBe(false))
+    expect(reopenedStore.session(session.id)?.usage).toEqual({ inputTokens: 1150, outputTokens: 75, cacheReadTokens: 0, costUsd: 0 })
+    const lastCompleted = reopenedStore.events(session.id).findLast((e) => e.kind === 'turn.completed')
+    expect(lastCompleted).toMatchObject({ kind: 'turn.completed', usage: { inputTokens: 50, outputTokens: 15, cacheReadTokens: 0 } })
+    reopenedStore.flush()
+  } finally {
+    ADAPTERS.agy = origAgy
+  }
+})
+
+it('reconstructs baseline from legacy raw cumulative usage events without summing them', async () => {
+  const turns: { sink: TurnSink; end(): void }[] = []
+  const origAgy = ADAPTERS.agy
+  ADAPTERS.agy = {
+    ...ADAPTERS.agy,
+    cumulativeUsage: true,
+    start(_req, sink) {
+      let end!: () => void
+      const done = new Promise<void>((resolve) => { end = resolve })
+      turns.push({ sink, end })
+      return { done, interrupt() {}, respondPermission() {} }
+    }
+  }
+  try {
+    const { data, store, session } = setup()
+    store.upsertSession({
+      ...session,
+      agent: 'agy',
+      nativeSessionId: 'a-1',
+      usage: { inputTokens: 150, outputTokens: 0, cacheReadTokens: 0, costUsd: 0 }
+    })
+    store.record(session.id, { kind: 'session.started', agent: 'agy', nativeSessionId: 'a-1', cwd: '' })
+    store.record(session.id, { kind: 'turn.completed', ok: true, usage: { inputTokens: 100 } })
+    store.record(session.id, { kind: 'session.started', agent: 'agy', nativeSessionId: 'a-1', cwd: '' })
+    store.record(session.id, { kind: 'turn.completed', ok: true, usage: { inputTokens: 150 } })
+    store.flush()
+
+    const reopenedStore = new Store(data)
+    const reopenedSettings = { agents: { agy: { binaryPath: '', defaultModel: '', extraArgs: '', env: '' } }, connectors: [] } as unknown as Settings
+    const reopenedManager = new SessionManager(reopenedStore, new ArtifactStore(join(data, 'artifacts')), () => reopenedSettings, {
+      event: () => undefined,
+      changed: () => undefined,
+      filesChanged: () => undefined,
+      artifactsChanged: () => undefined
+    })
+    await reopenedManager.send({ sessionId: session.id, text: 'turn 3', attachments: [] })
+    turns[0].sink.emit({ kind: 'session.started', agent: 'agy', nativeSessionId: 'a-1', cwd: '' })
+    turns[0].sink.emit({ kind: 'turn.completed', ok: true, usage: { inputTokens: 200 } })
+    turns[0].end()
+    await vi.waitFor(() => expect(reopenedManager.isRunning(session.id)).toBe(false))
+
+    expect(reopenedStore.session(session.id)?.usage.inputTokens).toBe(200)
+    const lastCompleted = reopenedStore.events(session.id).findLast((e) => e.kind === 'turn.completed')
+    expect(lastCompleted).toMatchObject({ kind: 'turn.completed', usage: { inputTokens: 50 } })
+  } finally {
+    ADAPTERS.agy = origAgy
+  }
+})

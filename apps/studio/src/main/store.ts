@@ -15,11 +15,15 @@ interface RecoveryState {
   seq: number
   openTurn: boolean
   pending: Set<string>
+  /** Request id of the last plain-text follow-up question that still awaits an answer. */
+  messageQuestion?: string
 }
 interface RecoveryWatermark {
+  version?: number
   seq: number
   openTurn: boolean
   pending: string[]
+  messageQuestion?: string
   dev: number
   ino: number
   size: number
@@ -29,9 +33,16 @@ interface RecoveryWatermark {
 function updateRecovery(state: RecoveryState, event: SessionEvent): void {
   state.seq = Math.max(state.seq, event.seq)
   if (event.kind === 'user.message' || event.kind === 'session.started') state.openTurn = true
+  if (event.kind === 'user.message') state.messageQuestion = undefined
   if (event.kind === 'turn.completed') state.openTurn = false
-  if (event.kind === 'permission.request' && event.questionTransport !== 'message') state.pending.add(event.requestId)
-  if (event.kind === 'permission.resolved') state.pending.delete(event.requestId)
+  if (event.kind === 'permission.request') {
+    if (event.questionTransport === 'message') state.messageQuestion = event.requestId
+    else state.pending.add(event.requestId)
+  }
+  if (event.kind === 'permission.resolved') {
+    state.pending.delete(event.requestId)
+    if (state.messageQuestion === event.requestId) state.messageQuestion = undefined
+  }
 }
 
 function eventLines(text: string): SessionEvent[] {
@@ -150,11 +161,12 @@ export class Store {
     if (!st) return { recovery, reused: true }
 
     let offset = 0
-    if (watermark && st.dev === watermark.dev && st.ino === watermark.ino &&
+    if (watermark && watermark.version === 2 && st.dev === watermark.dev && st.ino === watermark.ino &&
         (st.size > watermark.size || st.size === watermark.size && st.mtimeMs === watermark.mtime)) {
       recovery.seq = watermark.seq
       recovery.openTurn = watermark.openTurn
       recovery.pending = new Set(watermark.pending)
+      recovery.messageQuestion = watermark.messageQuestion
       offset = watermark.size
       if (st.size === offset) return { recovery, reused: true }
     }
@@ -192,6 +204,11 @@ export class Store {
 
   session(id: string): Session | undefined {
     return this.state.sessions.find((s) => s.id === id)
+  }
+
+  /** Request id of a plain-text follow-up question still awaiting an answer, read from the index. */
+  pendingMessageQuestion(sessionId: string): string | undefined {
+    return this.recovery.get(sessionId)?.messageQuestion
   }
 
   upsertProject(project: Project): void {
@@ -311,7 +328,10 @@ export class Store {
         const last = Buffer.alloc(1)
         // Only checkpoint complete record boundaries. A torn tail is replayed and repaired.
         if (size && readSync(fd, last, 0, 1, size - 1) === 1 && last[0] === 10) {
-          recovery[id] = { seq: state.seq, openTurn: state.openTurn, pending: [...state.pending], dev, ino, size, mtime }
+          recovery[id] = {
+            version: 2, seq: state.seq, openTurn: state.openTurn, pending: [...state.pending],
+            messageQuestion: state.messageQuestion, dev, ino, size, mtime
+          }
         }
       } finally {
         closeSync(fd)

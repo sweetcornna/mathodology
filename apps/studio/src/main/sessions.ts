@@ -10,7 +10,7 @@ import type {
   Settings,
   Project
 } from '@shared/types'
-import type { Turn } from './agents/base'
+import { pick, type Turn } from './agents/base'
 import type { ArtifactStore, Attribution, Captured } from './artifacts'
 import { agentEnv, agentSettings, envFor, resolveBinary } from './agents/detect'
 import { ADAPTERS } from './agents/registry'
@@ -43,14 +43,12 @@ export interface SessionHooks {
 const QUEUE_LIMIT = 20
 const MESSAGE_QUESTION_PREFIX = 'message-question-'
 
-type MessageQuestion = Extract<SessionEvent, { kind: 'permission.request' }>
-
 /** Project-relative paths a file-writing tool call names, from its recorded changes or input. */
 function namedPaths(project: Project, call: Extract<SessionEventBody, { kind: 'tool.call' }>): string[] {
-  const input = (call.input ?? {}) as Record<string, unknown>
+  const picked = pick(call.input, 'file_path', 'path', 'notebook_path', 'absolute_path', 'target_file', 'filename')
   const raw = [
     ...(call.changes ?? []).map((c) => c.path),
-    ...['file_path', 'path', 'notebook_path', 'absolute_path', 'filename'].map((k) => input[k]).filter((v): v is string => typeof v === 'string')
+    ...(typeof picked === 'string' ? [picked] : [])
   ]
   return raw.flatMap((p) => {
     const rel = isAbsolute(p) ? relative(project.path, p) : p
@@ -62,6 +60,7 @@ export class SessionManager {
   private turns = new Map<string, Turn>()
   private attribution = new Map<string, { projectId: string; overlap: boolean }>()
   private admittingQueue = new Map<string, string>()
+  private cumulativeUsage = new Map<string, { inputTokens: number; outputTokens: number; cacheReadTokens: number; costUsd: number }>()
   private closing = false
 
   constructor(
@@ -149,8 +148,8 @@ export class SessionManager {
     if (patch.agent !== undefined && patch.agent !== session.agent) {
       next.agent = patch.agent
       next.nativeSessionId = undefined
-      const followUp = this.pendingMessageQuestion(sessionId)
-      if (followUp) this.emit(sessionId, { kind: 'permission.resolved', requestId: followUp.requestId, allow: false })
+      const followUp = this.store.pendingMessageQuestion(sessionId)
+      if (followUp) this.emit(sessionId, { kind: 'permission.resolved', requestId: followUp, allow: false })
     }
     return this.save(sessionId, next)
   }
@@ -170,13 +169,32 @@ export class SessionManager {
     return event
   }
 
-  private pendingMessageQuestion(sessionId: string): MessageQuestion | undefined {
-    const event = this.store.events(sessionId).findLast((event) =>
-      event.kind === 'user.message' ||
-      event.kind === 'permission.request' && event.questionTransport === 'message' ||
-      event.kind === 'permission.resolved' && event.requestId.startsWith(MESSAGE_QUESTION_PREFIX)
-    )
-    return event?.kind === 'permission.request' ? event : undefined
+  /**
+   * Reconstruct cumulative usage baseline for one native conversation from persisted turn events
+   * after restart. Uses max over `ev.cumulativeUsage ?? ev.usage` so legacy events (which stored raw
+   * cumulative counters in `usage`) and new events (which store them in `cumulativeUsage`) both
+   * recover the true last counter instead of summing them.
+   */
+  private nativeConversationUsage(sessionId: string, agent: Session['agent'], nativeSessionId: string): {
+    inputTokens: number; outputTokens: number; cacheReadTokens: number; costUsd: number
+  } {
+    const total = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, costUsd: 0 }
+    let activeNativeId: string | undefined
+    let activeAgent: Session['agent'] | undefined
+    for (const ev of this.store.events(sessionId)) {
+      if (ev.kind === 'session.started') {
+        activeAgent = ev.agent
+        activeNativeId = ev.nativeSessionId
+      } else if (ev.kind === 'turn.completed' && activeAgent === agent && activeNativeId === nativeSessionId) {
+        const raw = ev.cumulativeUsage ?? ev.usage
+        if (!raw) continue
+        total.inputTokens = Math.max(total.inputTokens, raw.inputTokens ?? 0)
+        total.outputTokens = Math.max(total.outputTokens, raw.outputTokens ?? 0)
+        total.cacheReadTokens = Math.max(total.cacheReadTokens, raw.cacheReadTokens ?? 0)
+        total.costUsd = Math.max(total.costUsd, raw.costUsd ?? 0)
+      }
+    }
+    return total
   }
 
   send(input: SendMessageInput): Promise<void> {
@@ -336,24 +354,62 @@ export class SessionManager {
       const trackCapture = (capture: void | Promise<void>): void => {
         if (capture) {
           captures.add(capture)
-          void capture.then(() => captures.delete(capture))
+          void capture.finally(() => captures.delete(capture))
         }
       }
       const finish = (body: Extract<SessionEventBody, { kind: 'turn.completed' }>): void => {
         if (!owns() || !this.store.session(session.id)) return
         continueQueue = body.ok
+        let emittedBody = body
         if (body.usage) {
           const u = current.usage
+          let delta = {
+            inputTokens: body.usage.inputTokens ?? 0,
+            outputTokens: body.usage.outputTokens ?? 0,
+            cacheReadTokens: body.usage.cacheReadTokens ?? 0,
+            costUsd: body.usage.costUsd ?? 0
+          }
+          if (adapter.cumulativeUsage) {
+            const nativeId = current.nativeSessionId || resumeId
+            const convKey = `${session.id}:${session.agent}:${nativeId || session.id}`
+            const prev = this.cumulativeUsage.get(convKey) ?? (
+              resumeId && nativeId
+                ? this.nativeConversationUsage(session.id, session.agent, nativeId)
+                : { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, costUsd: 0 }
+            )
+            delta = {
+              inputTokens: Math.max(0, delta.inputTokens - prev.inputTokens),
+              outputTokens: Math.max(0, delta.outputTokens - prev.outputTokens),
+              cacheReadTokens: Math.max(0, delta.cacheReadTokens - prev.cacheReadTokens),
+              costUsd: Math.max(0, delta.costUsd - prev.costUsd)
+            }
+            this.cumulativeUsage.set(convKey, {
+              inputTokens: Math.max(prev.inputTokens, body.usage.inputTokens ?? 0),
+              outputTokens: Math.max(prev.outputTokens, body.usage.outputTokens ?? 0),
+              cacheReadTokens: Math.max(prev.cacheReadTokens, body.usage.cacheReadTokens ?? 0),
+              costUsd: Math.max(prev.costUsd, body.usage.costUsd ?? 0)
+            })
+            emittedBody = {
+              ...body,
+              usage: delta,
+              cumulativeUsage: {
+                inputTokens: body.usage.inputTokens ?? 0,
+                outputTokens: body.usage.outputTokens ?? 0,
+                cacheReadTokens: body.usage.cacheReadTokens ?? 0,
+                costUsd: body.usage.costUsd ?? 0
+              }
+            }
+          }
           save({
             usage: {
-              inputTokens: u.inputTokens + (body.usage.inputTokens ?? 0),
-              outputTokens: u.outputTokens + (body.usage.outputTokens ?? 0),
-              cacheReadTokens: u.cacheReadTokens + (body.usage.cacheReadTokens ?? 0),
-              costUsd: u.costUsd + (body.usage.costUsd ?? 0)
+              inputTokens: u.inputTokens + delta.inputTokens,
+              outputTokens: u.outputTokens + delta.outputTokens,
+              cacheReadTokens: u.cacheReadTokens + delta.cacheReadTokens,
+              costUsd: u.costUsd + delta.costUsd
             }
           })
         }
-        this.emit(session.id, body)
+        this.emit(session.id, emittedBody)
         save({ status: body.ok || body.summary === 'interrupted' ? 'idle' : 'error' })
         if (resumeFailed && this.store.session(session.id)?.agent === session.agent) {
           save({ nativeSessionId: undefined })
@@ -393,7 +449,13 @@ export class SessionManager {
               if (body.kind === 'permission.resolved' && pending.delete(body.requestId) && !pending.size && current.status === 'waiting') {
                 save({ status: 'running' })
               }
-              if (body.kind === 'tool.result') this.hooks.filesChanged(project.id)
+              if (body.kind === 'tool.result') {
+                const call = calls.get(body.callId)
+                // Read-only actions cannot have changed files; skipping them keeps the file tree
+                // from refetching on every Read/Grep result of a tool-heavy turn.
+                const readOnly = call && (call.toolKind === 'read' || call.toolKind === 'search' || call.toolKind === 'web' || call.toolKind === 'todo')
+                if (!readOnly) this.hooks.filesChanged(project.id)
+              }
               if (body.kind === 'tool.call') {
                 calls.set(body.callId, body)
                 if (!body.parentCallId) lastAssistantText = ''
@@ -511,7 +573,7 @@ export class SessionManager {
       turn?.respondPermission(requestId, allow, always, answers)
       return
     }
-    if (turn || !this.store.session(sessionId) || this.pendingMessageQuestion(sessionId)?.requestId !== requestId) return
+    if (turn || !this.store.session(sessionId) || this.store.pendingMessageQuestion(sessionId) !== requestId) return
     if (!allow) {
       this.emit(sessionId, { kind: 'permission.resolved', requestId, allow: false })
       return

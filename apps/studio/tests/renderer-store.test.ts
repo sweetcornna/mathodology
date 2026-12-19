@@ -439,4 +439,49 @@ describe('renderer store lifecycle', () => {
       vi.useRealTimers()
     }
   })
+
+  it('scopes files:changed throttle per project and preserves draft permissionMode/effort on startup-default save', async () => {
+    vi.useFakeTimers()
+    try {
+      const api = mockApi()
+      const { useStudio } = await import('../src/renderer/src/store')
+      const cleanup = useStudio.getState().subscribe()
+      useStudio.setState({ activeProjectId: 'p1', filesVersion: 0 })
+
+      api.emit('files:changed', { projectId: 'p1' })
+      expect(useStudio.getState().filesVersion).toBe(1)
+
+      useStudio.setState({ activeProjectId: 'p2' })
+      api.emit('files:changed', { projectId: 'p2' })
+      expect(useStudio.getState().filesVersion).toBe(2)
+
+      api.emit('files:changed', { projectId: 'p2' })
+      api.emit('files:changed', { projectId: 'p2' })
+      expect(useStudio.getState().filesVersion).toBe(2)
+
+      vi.advanceTimersByTime(150)
+      expect(useStudio.getState().filesVersion).toBe(3)
+
+      // Saving startup default agent/model must not clobber the user's selected permissionMode or effort.
+      const baseSettings: Settings = { ...settings, defaultAgent: 'claude', defaultPermissionMode: 'bypass' }
+      api.call.mockImplementationOnce(async (_ch, arg1) => {
+        const patch = arg1 as Partial<Settings>
+        return { ...baseSettings, ...patch, agents: { ...baseSettings.agents, ...patch.agents } }
+      })
+      useStudio.setState({
+        settings: baseSettings,
+        activeSessionId: null,
+        draft: { agent: 'claude', model: 'opus', effort: 'high', permissionMode: 'plan' }
+      })
+      await useStudio.getState().saveSettings({
+        defaultAgent: 'claude',
+        agents: { claude: { binaryPath: '', defaultModel: 'opus', extraArgs: '', env: '' } } as Settings['agents']
+      })
+      expect(useStudio.getState().draft).toEqual({ agent: 'claude', model: 'opus', effort: 'high', permissionMode: 'plan' })
+
+      cleanup()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

@@ -116,6 +116,19 @@ describe('recovering interrupted event logs', () => {
     expect(readFileSync(path, 'utf8').startsWith(`${previous}\n`)).toBe(true)
     expect(recovered.events('s1').map((e) => e.seq)).toEqual([1, 2, 3])
   })
+
+  it('indexes a pending message question across a restart and clears it when answered', () => {
+    const { dir, store } = savedSession()
+    store.record('s1', {
+      kind: 'permission.request', requestId: 'message-question-2', toolName: 'question', title: 'Next?', input: null,
+      questions: [{ id: 'reply', question: 'Next?', options: [] }], questionTransport: 'message'
+    })
+    store.flush()
+    const reopened = new Store(dir)
+    expect(reopened.pendingMessageQuestion('s1')).toBe('message-question-2')
+    reopened.record('s1', { kind: 'permission.resolved', requestId: 'message-question-2', allow: true })
+    expect(reopened.pendingMessageQuestion('s1')).toBeUndefined()
+  })
 })
 
 describe('state files', () => {
@@ -237,4 +250,28 @@ it('resumes recovery at a saved byte offset, including permission requests after
     { seq: 5, kind: 'permission.resolved', requestId: 'pending', allow: false },
     { seq: 6, kind: 'turn.completed', summary: 'interrupted' }
   ])
+})
+
+it('replays legacy watermarks without version 2 so pendingMessageQuestion is rebuilt', () => {
+  const { dir, store } = savedSession()
+  store.record('s1', { kind: 'user.message', text: 'start', attachments: [] })
+  store.record('s1', {
+    kind: 'permission.request',
+    requestId: 'message-question-legacy',
+    toolName: 'question',
+    title: 'Which?',
+    input: null,
+    questionTransport: 'message'
+  })
+  store.record('s1', { kind: 'turn.completed', ok: true })
+  store.flush()
+
+  const statePath = join(dir, 'state.json')
+  const persisted = JSON.parse(readFileSync(statePath, 'utf8'))
+  expect(persisted.recovery.s1.version).toBe(2)
+  delete persisted.recovery.s1.version
+  delete persisted.recovery.s1.messageQuestion
+  writeFileSync(statePath, JSON.stringify(persisted, null, 2))
+
+  expect(new Store(dir).pendingMessageQuestion('s1')).toBe('message-question-legacy')
 })

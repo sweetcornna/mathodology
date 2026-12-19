@@ -437,7 +437,7 @@ describe('Agent Client Protocol', () => {
       { id: 'search', name: 'Search', enabled: true, command: 'uvx', args: ['free-search-mcp'], env: { A: '1' } },
       { id: 'remote', name: 'Remote', enabled: true, url: 'https://mcp.example/mcp' }
     ]
-    expect(acpMcpServers(connectors, false)).toEqual([{ name: 'search', command: 'uvx', args: ['free-search-mcp'], env: [{ name: 'A', value: '1' }] }])
-    expect(acpMcpServers(connectors, true)[1]).toEqual({ type: 'http', name: 'remote', url: 'https://mcp.example/mcp', headers: [] })
+    expect(acpMcpServers(connectors, false, {})).toEqual([{ name: 'search', command: 'uvx', args: ['free-search-mcp'], env: [{ name: 'A', value: '1' }] }])
+    expect(acpMcpServers(connectors, true, {})[1]).toEqual({ type: 'http', name: 'remote', url: 'https://mcp.example/mcp', headers: [] })
   })
 })

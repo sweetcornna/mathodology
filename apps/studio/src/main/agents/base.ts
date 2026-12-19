@@ -82,6 +82,8 @@ export interface AgentAdapter {
   takesSessionId?: boolean
   /** The CLI forgets an appended system prompt between runs, so Studio sends it every turn. */
   systemPromptEachTurn?: boolean
+  /** The CLI reports conversation-cumulative token usage on each result instead of per-turn usage. */
+  cumulativeUsage?: boolean
   /** Used when the installed CLI cannot report its own models. */
   models: ModelInfo[]
   /** Arguments that print the version; empty for a CLI that has none, which then counts as found. */
@@ -119,7 +121,7 @@ export function classifyTool(name: string): ToolKind {
   if (/^(write|write_file|write_to_file)/.test(n)) return 'write'
   if (/^(grep|glob|ls|list_dir|list_directory|search_file_content|find|search)/.test(n)) return 'search'
   if (/^(task|agent|invoke_subagent)$/.test(n)) return 'task'
-  if (/^(todowrite|todo_list|todo|update_plan|write_todos)/.test(n)) return 'todo'
+  if (/^(todowrite|todo_list|todo|update_plan|write_todos|update_steps|update_focus)/.test(n)) return 'todo'
   if (n === 'skill') return 'skill'
   return 'other'
 }

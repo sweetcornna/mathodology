@@ -191,10 +191,18 @@ function sameDraft(a: ComposerDraft | undefined, b: ComposerDraft): boolean {
   return text === b.text && sameAttachments(files, b.attachments)
 }
 
-function defaultDraft(settings: Settings | null): Draft {
+function defaultDraft(settings: Settings | null, agents?: AgentInfo[]): Draft {
+  let agent: AgentId = settings?.defaultAgent ?? 'claude'
+  if (agents?.length) {
+    const picked = agents.find((a) => a.id === agent)
+    if (!picked?.available) {
+      const firstAvail = agents.find((a) => a.available)
+      if (firstAvail) agent = firstAvail.id
+    }
+  }
   return {
-    agent: settings?.defaultAgent ?? 'claude',
-    model: '',
+    agent,
+    model: settings?.agents?.[agent]?.defaultModel ?? '',
     effort: '',
     permissionMode: settings?.defaultPermissionMode ?? 'ask'
   }
@@ -345,6 +353,9 @@ export const useStudio = create<StudioState>((set, get) => {
   let toastSeq = 0
   let toastTimer: ReturnType<typeof setTimeout> | null = null
   let connectorQueue: Promise<void> = Promise.resolve()
+  let filesRefreshTimer: ReturnType<typeof setTimeout> | null = null
+  let filesRefreshAgain = false
+  let filesRefreshProjectId: string | null = null
 
   const loadedEvents = new Set<string>()
   const loadingEvents = new Map<string, Promise<SessionEvent[]>>()
@@ -456,9 +467,9 @@ export const useStudio = create<StudioState>((set, get) => {
           ready: true
         })
         const session = sessions.find((s) => s.id === last.sessionId && s.projectId === project?.id)
-        if (session) await get().selectSession(session.id)
         void get().loadArtifacts()
         void get().refreshAgents()
+        if (session) await get().selectSession(session.id)
       })().catch((error: unknown) => {
         initialization = null
         throw error
@@ -486,7 +497,27 @@ export const useStudio = create<StudioState>((set, get) => {
         }))
       })
       const offFiles = api.on('files:changed', ({ projectId }) => {
-        if (projectId === get().activeProjectId) set((st) => ({ filesVersion: st.filesVersion + 1 }))
+        if (projectId !== get().activeProjectId) return
+        // Throttle bursts of tool results per project: bump on the leading edge, then coalesce
+        // trailing notifications for the same active project into one refresh; switching projects starts fresh.
+        if (filesRefreshTimer && filesRefreshProjectId === projectId) {
+          filesRefreshAgain = true
+          return
+        }
+        if (filesRefreshTimer) clearTimeout(filesRefreshTimer)
+        filesRefreshProjectId = projectId
+        filesRefreshAgain = false
+        set((st) => ({ filesVersion: st.filesVersion + 1 }))
+        filesRefreshTimer = setTimeout(() => {
+          const targetProject = filesRefreshProjectId
+          const again = filesRefreshAgain
+          filesRefreshTimer = null
+          filesRefreshAgain = false
+          filesRefreshProjectId = null
+          if (again && targetProject && get().activeProjectId === targetProject) {
+            set((st) => ({ filesVersion: st.filesVersion + 1 }))
+          }
+        }, 150)
       })
       const offReviews = api.on('review:changed', (r) => {
         pushedDuringReviewLoad.get(r.sessionId)?.set(r.id, r)
@@ -503,17 +534,57 @@ export const useStudio = create<StudioState>((set, get) => {
         offFiles()
         offReviews()
         offArtifacts()
+        if (filesRefreshTimer) {
+          clearTimeout(filesRefreshTimer)
+          filesRefreshTimer = null
+        }
+        filesRefreshAgain = false
+        filesRefreshProjectId = null
       }
     },
 
     async refreshAgents(refresh) {
       const agents = await api.call('agents:detect', refresh)
-      set({ agents })
+      set((st) => {
+        if (st.activeSessionId) return { agents }
+        const cur = agents.find((a) => a.id === st.draft.agent)
+        if (cur && !cur.available) {
+          const fallback = agents.find((a) => a.available)
+          if (fallback) {
+            return {
+              agents,
+              draft: {
+                ...st.draft,
+                agent: fallback.id,
+                model: st.settings?.agents?.[fallback.id]?.defaultModel ?? '',
+                effort: ''
+              }
+            }
+          }
+        }
+        return { agents }
+      })
     },
 
     async saveSettings(patch) {
       const settings = await api.call('settings:set', patch)
-      set({ settings })
+      set((st) => {
+        if (st.activeSessionId) return { settings }
+        let draft = st.draft
+        if (patch.defaultAgent !== undefined) {
+          const d = defaultDraft(settings, st.agents)
+          if (d.agent !== draft.agent) draft = { ...draft, agent: d.agent, model: d.model, effort: '' }
+        }
+        if (patch.agents?.[draft.agent] !== undefined) {
+          const prev = st.settings?.agents?.[draft.agent]?.defaultModel ?? ''
+          const next = settings.agents?.[draft.agent]?.defaultModel ?? ''
+          if (next !== prev && next !== draft.model) draft = { ...draft, model: next, effort: '' }
+        }
+        if (patch.defaultPermissionMode !== undefined && settings.defaultPermissionMode !== st.settings?.defaultPermissionMode) {
+          draft = { ...draft, permissionMode: settings.defaultPermissionMode ?? 'ask' }
+        }
+        return draft === st.draft ? { settings } : { settings, draft }
+      })
     },
 
     updateConnectors(updater) {
@@ -541,7 +612,7 @@ export const useStudio = create<StudioState>((set, get) => {
         activeProjectId: id,
         activeSessionId: null,
         previewRel: null,
-        draft: defaultDraft(get().settings),
+        draft: defaultDraft(get().settings, get().agents),
         ...(changed ? { artifacts: [], artifactView: null } : {})
       })
       remember(id, null)
@@ -577,7 +648,7 @@ export const useStudio = create<StudioState>((set, get) => {
     async selectSession(id) {
       navigationGen++
       if (!id) {
-        set({ activeSessionId: null, draft: defaultDraft(get().settings) })
+        set({ activeSessionId: null, draft: defaultDraft(get().settings, get().agents) })
         return
       }
       const session = get().sessions.find((s) => s.id === id)
@@ -596,7 +667,7 @@ export const useStudio = create<StudioState>((set, get) => {
       })
       remember(session.projectId, id)
       if (projectChanged) void get().loadArtifacts()
-      void loadReviews(id)
+      void loadReviews(id).catch((err) => get().showToast(formatIpcError(err), 'error'))
       if (!loadedEvents.has(id) || !get().events[id]) {
         await get().loadEvents(id)
       }
@@ -606,7 +677,7 @@ export const useStudio = create<StudioState>((set, get) => {
       navigationGen++
       set({
         activeSessionId: null,
-        draft: defaultDraft(get().settings)
+        draft: defaultDraft(get().settings, get().agents)
       })
       remember(get().activeProjectId, null)
     },
@@ -643,7 +714,7 @@ export const useStudio = create<StudioState>((set, get) => {
       if (wasActive) navigationGen++
       set((st) => ({
         sessions: st.sessions.filter((s) => s.id !== id),
-        ...(wasActive ? { activeSessionId: null, draft: defaultDraft(st.settings) } : {})
+        ...(wasActive ? { activeSessionId: null, draft: defaultDraft(st.settings, st.agents) } : {})
       }))
       if (wasActive) remember(get().activeProjectId, null)
       evictSessions([id])
@@ -800,8 +871,12 @@ export const useStudio = create<StudioState>((set, get) => {
         set({ artifacts: [] })
         return
       }
-      const artifacts = await api.call('artifacts:list', projectId)
-      if (req === artifactsSeq && get().activeProjectId === projectId) set({ artifacts })
+      try {
+        const artifacts = await api.call('artifacts:list', projectId)
+        if (req === artifactsSeq && get().activeProjectId === projectId) set({ artifacts })
+      } catch (err) {
+        get().showToast(formatIpcError(err), 'error')
+      }
     },
 
     openArtifact(artifactId, v) {

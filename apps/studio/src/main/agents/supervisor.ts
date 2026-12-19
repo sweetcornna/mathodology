@@ -1,4 +1,4 @@
-import { spawnSync, type ChildProcess } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
 
 const running = new Set<ChildProcess>()
 
@@ -83,13 +83,32 @@ export function supervise(child: ChildProcess) {
 /**
  * Stop a CLI and whatever it started. On POSIX the CLI leads its own process group; Windows has no
  * groups, so taskkill walks the process tree (a shim or wrapper alone would leave the agent running).
- * It runs synchronously: on quit, Studio exits right after, and grandchildren outlive their job.
  */
 export function killTree(child: ChildProcess, signal: NodeJS.Signals): void {
   if (!child.pid) return
   if (process.platform === 'win32') {
-    const r = spawnSync('taskkill', ['/pid', String(child.pid), '/t', '/f'], { stdio: 'ignore', windowsHide: true, timeout: 5000 })
-    if (r.error) child.kill(signal)
+    // Spawn taskkill without blocking the main process; the killer keeps running on its own even
+    // if Electron exits right after. It only lives for the duration of the tree walk.
+    try {
+      const killer = spawn('taskkill', ['/pid', String(child.pid), '/t', '/f'], { stdio: 'ignore', windowsHide: true })
+      let settled = false
+      const finish = (failed: boolean) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        if (failed && child.exitCode == null && child.signalCode == null) child.kill(signal)
+      }
+      const timer = setTimeout(() => {
+        finish(true)
+        killer.kill()
+      }, 5000)
+      timer.unref()
+      killer.once('error', () => finish(true))
+      killer.once('exit', (code) => finish(code !== 0))
+      killer.unref()
+    } catch {
+      child.kill(signal)
+    }
     return
   }
   try {
