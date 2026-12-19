@@ -46,6 +46,12 @@ function patchProjectState(projectId: string, updater: (prev: ProjectCheckState)
   for (const listener of stateListeners) listener()
 }
 
+function formatCheckTime(iso: string): string {
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso.slice(11, 16)
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+
 function where(issue: CheckIssue): string {
   return issue.file ? `${issue.file}${issue.line ? `:${issue.line}` : ''}` : ''
 }
@@ -144,7 +150,7 @@ export function ChecksTab() {
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex flex-wrap items-center gap-2 border-b border-line px-3 py-2.5">
         <span className="text-[0.86rem] font-medium">{t('checks.title')}</span>
-        {report && <span className="text-[0.75rem] text-fg-4 tabular-nums">{report.generated_at.slice(11, 16)}</span>}
+        {report && <span className="text-[0.75rem] text-fg-4 tabular-nums">{formatCheckTime(report.generated_at)}</span>}
         <span className="flex-1" />
         {busy ? (
           <span className="inline-flex items-center gap-1.5 text-[0.786rem] text-fg-3">

@@ -53,6 +53,24 @@ describe('buildDigest', () => {
     expect(digest).toContain('produced figures/fit.png v2 (turn)')
   })
 
+  it('formats Antigravity CLI capitalized CommandLine and Path tool inputs concisely', () => {
+    const digest = buildDigest(
+      session,
+      project,
+      events([
+        { kind: 'user.message', text: 'Write code', attachments: [] },
+        { kind: 'tool.call', callId: 'c1', name: 'run_command', toolKind: 'shell', title: 'run', input: { CommandLine: 'python code/sim.py' } },
+        { kind: 'tool.result', callId: 'c1', output: 'done', isError: false },
+        { kind: 'tool.call', callId: 'c2', name: 'write_file', toolKind: 'write', title: 'sim.py', input: { Path: '/tmp/demo/code/sim.py', Content: 'x'.repeat(2000) } },
+        { kind: 'tool.result', callId: 'c2', output: 'Created file.', isError: false },
+        { kind: 'turn.completed', ok: true }
+      ])
+    )
+    expect(digest).toContain('[call:c1] run_command `python code/sim.py` → ok')
+    expect(digest).toContain('[call:c2] write_file /tmp/demo/code/sim.py → ok')
+    expect(digest).not.toContain('xxxx')
+  })
+
   it('drops the oldest turns first when the record is too long', () => {
     const bodies: SessionEventBody[] = []
     for (let i = 1; i <= 20; i++)

@@ -1,3 +1,7 @@
+const platform = typeof window !== 'undefined' ? window.studio?.platform : undefined
+const revealZh = platform === 'darwin' ? '在访达中显示' : platform === 'win32' ? '在资源管理器中显示' : '在文件管理器中显示'
+const revealEn = platform === 'darwin' ? 'Reveal in Finder' : platform === 'win32' ? 'Reveal in Explorer' : 'Show in File Manager'
+
 export const commonZh = {
   'nav.newSession': '新会话',
   'nav.search': '搜索会话',
@@ -37,12 +41,12 @@ export const commonZh = {
   'project.locationExisting': '使用已有文件夹',
   'project.choose': '选择…',
   'project.installKit': '安装 Mathodology 技能包',
-  'project.installKitDesc': '复制 5 个竞赛技能、8 个角色和 AGENTS.md 到项目；已有文件不会被覆盖。',
+  'project.installKitDesc': '复制 6 个竞赛技能、8 个角色和 AGENTS.md 到项目；已有文件不会被覆盖。',
   'project.create': '创建',
   'project.cancel': '取消',
   'project.remove': '从列表移除',
   'project.removeConfirm': '从 Studio 移除这个项目及其会话记录？磁盘上的文件夹会保留。',
-  'project.reveal': '在访达中显示',
+  'project.reveal': revealZh,
   'project.kitMissing': '这个项目还没装技能包',
   'project.installNow': '立即安装',
   'project.contestTemplate': '会在 paper/ 生成「{name}」论文骨架，并让检查按这项赛事的格式规则提醒。',
@@ -136,12 +140,12 @@ export const commonEn: Record<keyof typeof commonZh, string> = {
   'project.locationExisting': 'Use an existing folder',
   'project.choose': 'Choose…',
   'project.installKit': 'Install the Mathodology kit',
-  'project.installKitDesc': 'Copies 5 contest skills, 8 roles and AGENTS.md into the project; existing files are never overwritten.',
+  'project.installKitDesc': 'Copies 6 contest skills, 8 roles and AGENTS.md into the project; existing files are never overwritten.',
   'project.create': 'Create',
   'project.cancel': 'Cancel',
   'project.remove': 'Remove from list',
   'project.removeConfirm': 'Remove this project and its session history from Studio? The folder on disk is kept.',
-  'project.reveal': 'Reveal in Finder',
+  'project.reveal': revealEn,
   'project.kitMissing': 'The Mathodology kit is not installed in this project',
   'project.installNow': 'Install now',
   'project.contestTemplate': "Creates the {name} paper skeleton in paper/ and checks the paper against that contest's format rules.",

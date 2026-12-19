@@ -38,7 +38,7 @@ export function Onboarding() {
     setDialog(null)
   }
 
-  if (!settings) return null
+  if (!open || !settings) return null
   const available = agents.filter((a) => a.available)
   const listed = agents.filter((a) => a.available || (!available.length && SUGGESTED.includes(a.id)))
   const others = agents.filter((a) => !listed.includes(a))
@@ -76,8 +76,11 @@ export function Onboarding() {
                 disabled={busy}
                 onClick={async () => {
                   setBusy(true)
-                  await refresh(true)
-                  setBusy(false)
+                  try {
+                    await refresh(true)
+                  } finally {
+                    setBusy(false)
+                  }
                 }}
               >
                 {busy ? <Spinner size={12} /> : <RefreshCw size={13} />}

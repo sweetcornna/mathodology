@@ -64,6 +64,10 @@ export function isPlainId(id: unknown): id is string {
   return typeof id === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(id)
 }
 
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+}
+
 export function writeAtomic(path: string, data: string | Buffer): void {
   const tmp = `${path}.${randomUUID()}.tmp`
   // On disk before the rename, so a crash leaves the old file or the new one, never an empty one.
@@ -74,6 +78,23 @@ export function writeAtomic(path: string, data: string | Buffer): void {
       fsyncSync(fd)
     } finally {
       closeSync(fd)
+    }
+    if (process.platform === 'win32') {
+      // Windows antivirus/indexers can briefly hold the destination file, causing transient EPERM/EBUSY.
+      // Never fall back to in-place truncation, which would risk corrupting the old file on partial writes.
+      for (let attempt = 0; ; attempt++) {
+        try {
+          renameSync(tmp, path)
+          return
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code
+          if ((code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') && attempt < 5) {
+            sleepSync(15 * (1 << attempt))
+            continue
+          }
+          throw err
+        }
+      }
     }
     renameSync(tmp, path)
   } catch (error) {

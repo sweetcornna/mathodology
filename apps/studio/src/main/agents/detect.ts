@@ -1,9 +1,10 @@
-import { accessSync, constants, existsSync, statSync } from 'node:fs'
+import { accessSync, constants, existsSync, mkdirSync, readdirSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { delimiter, dirname, join } from 'node:path'
 import { parseEnv } from '@shared/args'
 import { agentSpec } from '@shared/agents'
-import type { AgentId, AgentInfo, AgentSettings, Settings } from '@shared/types'
+import type { AgentAccount, AgentId, AgentInfo, AgentSettings, ModelInfo, Settings } from '@shared/types'
+import { readJson, writeAtomic } from '../store'
 import type { AgentAdapter } from './base'
 import { execCli } from './launch'
 
@@ -82,26 +83,107 @@ async function loginEnvironment(): Promise<NodeJS.ProcessEnv> {
   return env
 }
 
+interface PathIndexCache {
+  key: string
+  at: number
+  index: Map<string, string>
+}
+
+const PATH_INDEX_TTL_MS = 5000
+let pathIndexCache: PathIndexCache | undefined
+
+function cleanPathEntry(raw: string, platform: NodeJS.Platform): string {
+  const trimmed = raw.trim()
+  return platform === 'win32' ? trimmed.replace(/^"+|"+$/g, '').trim() : trimmed
+}
+
+/**
+ * Build a lookup map from command name (lowercased on Windows) to its first executable path on PATH.
+ * Doing one `readdirSync` per PATH directory instead of per-command×per-extension stat probes avoids
+ * thousands of synchronous filesystem calls during startup detection.
+ */
+function buildPathIndex(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): Map<string, string> {
+  const pathVal = env[envKey(env, 'PATH')] ?? ''
+  const pathextVal = platform === 'win32' ? (env[envKey(env, 'PATHEXT')] || '.COM;.EXE;.BAT;.CMD') : ''
+  const cacheKey = `${platform}\0${pathVal}\0${pathextVal}`
+  const now = Date.now()
+  if (pathIndexCache && pathIndexCache.key === cacheKey && now - pathIndexCache.at < PATH_INDEX_TTL_MS) {
+    return pathIndexCache.index
+  }
+  const index = new Map<string, string>()
+  const sep = platform === 'win32' ? ';' : delimiter
+  const seenDirs = new Set<string>()
+  const exts =
+    platform === 'win32'
+      ? pathextVal.split(';').map((e) => e.trim().toLowerCase()).filter((e) => /^\.(com|exe|bat|cmd)$/.test(e))
+      : ['']
+
+  for (const rawDir of pathVal.split(sep)) {
+    const dir = cleanPathEntry(rawDir, platform)
+    if (!dir) continue
+    const dirKey = platform === 'win32' ? dir.toLowerCase() : dir
+    if (seenDirs.has(dirKey)) continue
+    seenDirs.add(dirKey)
+    let entries: string[]
+    try {
+      entries = readdirSync(dir)
+    } catch {
+      continue
+    }
+    if (platform === 'win32') {
+      const byLower = new Map<string, string>()
+      for (const entry of entries) byLower.set(entry.toLowerCase(), entry)
+      for (const ext of exts) {
+        for (const [lower, actual] of byLower) {
+          if (!lower.endsWith(ext)) continue
+          const stem = lower.slice(0, -ext.length)
+          if (!stem) continue
+          const full = join(dir, actual)
+          if (!index.has(stem)) index.set(stem, full)
+          if (!index.has(lower)) index.set(lower, full)
+        }
+      }
+    } else {
+      for (const entry of entries) {
+        if (index.has(entry)) continue
+        const full = join(dir, entry)
+        try {
+          accessSync(full, constants.X_OK)
+          if (statSync(full).isFile()) index.set(entry, full)
+        } catch {
+          // keep looking
+        }
+      }
+    }
+  }
+  pathIndexCache = { key: cacheKey, at: now, index }
+  return index
+}
+
 /**
  * The first `name` on PATH. On Windows that is `name.exe`, `.cmd` and so on in PATHEXT order; npm
  * also puts an extensionless shell script there, which Windows cannot run.
  */
 export function whichSync(name: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): string | undefined {
-  const exts =
-    platform === 'win32'
-      ? (env[envKey(env, 'PATHEXT')] || '.COM;.EXE;.BAT;.CMD').split(';').filter((e) => /^\.(com|exe|bat|cmd)$/i.test(e))
-      : ['']
-  for (const dir of (env[envKey(env, 'PATH')] ?? '').split(platform === 'win32' ? ';' : delimiter)) {
-    if (!dir) continue
-    for (const ext of exts) {
-      const p = join(dir, name + ext.toLowerCase())
-      try {
-        accessSync(p, constants.X_OK)
-        if (statSync(p).isFile()) return p
-      } catch {
-        // keep looking
-      }
+  if (!name) return undefined
+  // Direct paths (e.g. C:\tool\foo.exe or /usr/bin/foo) resolve directly without scanning PATH.
+  if (name.includes('/') || name.includes('\\')) {
+    try {
+      if (platform !== 'win32') accessSync(name, constants.X_OK)
+      return statSync(name).isFile() ? name : undefined
+    } catch {
+      return undefined
     }
+  }
+  const index = buildPathIndex(env, platform)
+  const hit = index.get(platform === 'win32' ? name.toLowerCase() : name)
+  if (!hit) return undefined
+  try {
+    if (platform !== 'win32') accessSync(hit, constants.X_OK)
+    if (statSync(hit).isFile()) return hit
+  } catch {
+    // Stale entry in the short-lived index; invalidate and return undefined.
+    pathIndexCache = undefined
   }
   return undefined
 }
@@ -138,14 +220,47 @@ export function resolveBinary(adapter: AgentAdapter, settings: Settings, env: No
   return undefined
 }
 
+interface CachedAgentEntry {
+  sig: string
+  version?: string
+  models?: ModelInfo[]
+  account?: AgentAccount
+  available: boolean
+  note?: string
+}
+
+interface AgentCacheFile {
+  version: 1
+  entries: Partial<Record<AgentId, CachedAgentEntry>>
+}
+
+function binarySignature(path: string, own: AgentSettings): string | null {
+  try {
+    const st = statSync(path)
+    if (!st.isFile()) return null
+    return `${path}|${st.size}|${Math.trunc(st.mtimeMs)}|${own.extraArgs}|${own.env}`
+  } catch {
+    return null
+  }
+}
+
 export async function detectAgents(
   adapters: Record<AgentId, AgentAdapter>,
-  settings: Settings
+  settings: Settings,
+  opts?: { cacheFile?: string; skipCache?: boolean }
 ): Promise<AgentInfo[]> {
   const shellEnv = await agentEnv()
-  return Promise.all(
+  const cacheFile = opts?.cacheFile
+  const cache: AgentCacheFile = cacheFile && !opts?.skipCache
+    ? readJson<AgentCacheFile>(cacheFile, { version: 1, entries: {} })
+    : { version: 1, entries: {} }
+  const nextEntries: Partial<Record<AgentId, CachedAgentEntry>> = {}
+  let cacheDirty = false
+
+  const results = await Promise.all(
     Object.values(adapters).map(async (a): Promise<AgentInfo> => {
-      const env = envFor(shellEnv, agentSettings(settings, a.id))
+      const own = agentSettings(settings, a.id)
+      const env = envFor(shellEnv, own)
       const path = resolveBinary(a, settings, env)
       const base = {
         id: a.id,
@@ -157,22 +272,57 @@ export async function detectAgents(
         supersededBy: agentSpec(a.id)?.supersededBy
       }
       if (!path) return { ...base, available: false, note: 'not-found' }
+      const sig = binarySignature(path, own)
+      const hit = !opts?.skipCache && sig ? cache.entries?.[a.id] : undefined
+      const hitComplete = Boolean(hit && hit.sig === sig && hit.available && (!a.inspect || (hit.models && hit.models.length > 1)))
+      if (hit && hitComplete) {
+        nextEntries[a.id] = hit
+        return {
+          ...base,
+          models: hit.models && hit.models.length > 1 ? hit.models : a.models,
+          account: hit.account,
+          path,
+          version: hit.version,
+          available: hit.available,
+          note: hit.note
+        }
+      }
       const [out, found] = await Promise.all([
         a.versionArgs.length ? run(path, a.versionArgs, env) : Promise.resolve(''),
         a.inspect ? a.inspect(path, env).catch(() => ({ models: [] })) : Promise.resolve({ models: [] })
       ])
       const version = /\d+\.\d+\.\d+[\w.-]*/.exec(out)?.[0]
+      const available = Boolean(version) || !a.versionArgs.length
+      const inspected = !a.inspect || found.models.length > 1
+      const models = found.models.length > 1 ? found.models : a.models
+      const account = 'account' in found ? found.account : undefined
+      const note = available ? undefined : 'no-version'
+      // Only persist complete inspections; failed or empty inspections retry on the next launch.
+      if (sig && available && inspected) {
+        nextEntries[a.id] = { sig, version, models, account, available, note }
+        cacheDirty = true
+      }
       return {
         ...base,
-        models: found.models.length > 1 ? found.models : a.models,
-        account: 'account' in found ? found.account : undefined,
+        models,
+        account,
         path,
         version,
-        available: Boolean(version) || !a.versionArgs.length,
-        note: version || !a.versionArgs.length ? undefined : 'no-version'
+        available,
+        note
       }
     })
   )
+
+  if (cacheFile && (cacheDirty || opts?.skipCache)) {
+    try {
+      mkdirSync(dirname(cacheFile), { recursive: true })
+      writeAtomic(cacheFile, JSON.stringify({ version: 1, entries: nextEntries }))
+    } catch {
+      // Cache write failure is non-fatal.
+    }
+  }
+  return results
 }
 
 
@@ -182,18 +332,24 @@ export class AgentDetection {
 
   constructor(
     private readonly adapters: Record<AgentId, AgentAdapter>,
-    private readonly settings: () => Settings
+    private readonly settings: () => Settings,
+    private readonly cacheFile?: string
   ) {}
 
   invalidate(): void {
     this.generation++
     this.pending = undefined
+    pathIndexCache = undefined
   }
 
   get(refresh = false): Promise<AgentInfo[]> {
     if (this.pending && (!refresh || !this.pending.settled)) return this.pending.promise
+    if (refresh) pathIndexCache = undefined
     const generation = this.generation
-    const promise = detectAgents(this.adapters, structuredClone(this.settings())).then(
+    const promise = detectAgents(this.adapters, structuredClone(this.settings()), {
+      cacheFile: this.cacheFile,
+      skipCache: refresh
+    }).then(
       (agents) => this.generation === generation ? agents : this.get(),
       (error) => {
         if (this.generation !== generation) return this.get()

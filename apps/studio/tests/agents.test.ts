@@ -1,13 +1,16 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
-import type { SessionEventBody } from '@shared/types'
+import type { AgentId, SessionEventBody, Settings } from '@shared/types'
 import { AGENTS, agentSpec } from '../src/shared/agents'
 import { parseEnv } from '../src/shared/args'
 import { modelBrand } from '../src/shared/brands'
 import { AcpUpdateParser, acpMcpServers, autoDecision, modelsFrom, permissionOption, pickMode } from '../src/main/agents/acp'
 import { AgyStreamParser, agyArgs, agyInput, agyModels } from '../src/main/agents/agy'
-import type { TurnRequest } from '../src/main/agents/base'
+import type { AgentAdapter, TurnRequest } from '../src/main/agents/base'
 import { classifyTool, toolTitle } from '../src/main/agents/base'
-import { envFor } from '../src/main/agents/detect'
+import { detectAgents, envFor } from '../src/main/agents/detect'
 import { PiRpcParser, piModels } from '../src/main/agents/pi'
 import { qoderArgs } from '../src/main/agents/qoder'
 import { ADAPTERS } from '../src/main/agents/registry'
@@ -158,6 +161,47 @@ describe('Antigravity CLI stream-json', () => {
       { id: 'gemini-4-argon-high', label: 'Gemini 4 Argon (High)' }
     ])
     expect(agyModels('error: not signed in')).toEqual([])
+  })
+
+  it('turns `update_steps` into todo.update and computes wall-clock turn duration when startedAt is set', () => {
+    const s = sink()
+    const startedAt = Date.now() - 1200
+    const p = new AgyStreamParser(s, startedAt)
+    p.line(JSON.stringify({
+      event: 'step_update',
+      step_update: {
+        step_index: 1,
+        step_type: 'tool',
+        state: 'ACTIVE',
+        tool_name: 'update_steps',
+        tool_info: {
+          parameters: {
+            steps: [
+              { title: 'Parse problem', status: 'done' },
+              { title: 'Build PDE model', status: 'in_progress' },
+              { title: 'Draft paper', status: 'pending' }
+            ]
+          }
+        }
+      }
+    }))
+    p.line(JSON.stringify({
+      event: 'result',
+      result: { status: 'SUCCESS', duration_seconds: 9999, usage: { input_tokens: 100, output_tokens: 20 } }
+    }))
+    expect(s.events[0]).toMatchObject({ kind: 'tool.call', name: 'update_steps', toolKind: 'todo' })
+    expect(s.events[1]).toEqual({
+      kind: 'todo.update',
+      items: [
+        { content: 'Parse problem', status: 'completed' },
+        { content: 'Build PDE model', status: 'in_progress' },
+        { content: 'Draft paper', status: 'pending' }
+      ]
+    })
+    const completed = s.events.at(-1) as { kind: string; durationMs?: number }
+    expect(completed.kind).toBe('turn.completed')
+    expect(completed.durationMs).toBeGreaterThanOrEqual(1000)
+    expect(completed.durationMs).toBeLessThan(10_000)
   })
 })
 
@@ -455,5 +499,54 @@ describe('Agent Client Protocol', () => {
       { id: '["deepseek-official","deepseek-v4-flash"]', label: 'DeepSeek-V4-Flash' },
       { id: '["deepseek-account","deepseek-flash"]', label: 'DeepSeek-V4.1-Flash' }
     ])
+  })
+})
+
+describe('detectAgents cache', () => {
+  it('retries failed or empty inspections instead of permanently caching fallback models', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'studio-detect-cache-'))
+    try {
+      const cacheFile = join(dir, 'agents-cache.json')
+      let inspectCalls = 0
+      const adapter: AgentAdapter = {
+        id: 'agy',
+        name: 'Antigravity CLI',
+        binaryNames: ['agy'],
+        route: 'stream-json',
+        supportsApproval: false,
+        supportsResume: true,
+        versionArgs: ['--version'],
+        models: [{ id: '', label: 'Default' }],
+        async inspect() {
+          inspectCalls++
+          if (inspectCalls === 1) return { models: [] }
+          return { models: [{ id: '', label: 'Default' }, { id: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)' }] }
+        },
+        start() {
+          throw new Error('unused')
+        }
+      }
+      const adapters = { agy: adapter } as Record<AgentId, AgentAdapter>
+      const settings = {
+        agents: { agy: { binaryPath: process.execPath, defaultModel: '', extraArgs: '', env: '' } }
+      } as unknown as Settings
+
+      const first = await detectAgents(adapters, settings, { cacheFile })
+      expect(first[0].available).toBe(true)
+      expect(first[0].models).toEqual([{ id: '', label: 'Default' }])
+      expect(inspectCalls).toBe(1)
+
+      // Second launch must retry inspect() because the first inspection returned no models.
+      const second = await detectAgents(adapters, settings, { cacheFile })
+      expect(second[0].models).toHaveLength(2)
+      expect(inspectCalls).toBe(2)
+
+      // Third launch uses the persisted complete cache without calling inspect() again.
+      const third = await detectAgents(adapters, settings, { cacheFile })
+      expect(third[0].models).toHaveLength(2)
+      expect(inspectCalls).toBe(2)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

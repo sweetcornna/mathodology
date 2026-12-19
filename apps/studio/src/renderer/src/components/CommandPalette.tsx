@@ -31,6 +31,8 @@ export function CommandPalette() {
   const theme = useStudio((s) => s.settings?.theme)
   const st = useStudio.getState
 
+  if (!open) return null
+
   const run = (fn: () => void): void => {
     setDialog(null)
     fn()

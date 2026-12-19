@@ -250,7 +250,10 @@ export const Composer = forwardRef<ComposerHandle, { disabled?: boolean; home?: 
           e.preventDefault()
           setDragging(true)
         }}
-        onDragLeave={() => setDragging(false)}
+        onDragLeave={(e) => {
+          if (e.currentTarget.contains(e.relatedTarget as Node | null)) return
+          setDragging(false)
+        }}
         onDrop={(e) => {
           e.preventDefault()
           setDragging(false)
