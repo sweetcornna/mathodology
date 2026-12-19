@@ -75,6 +75,14 @@ describe('migrateConnectors', () => {
     expect(migrateConnectors({ connectors: [remote] }).map((c) => c.id)).toEqual(['search', 'zotero'])
   })
 
+  it('pins a saved Windows search server to a release that installs there, leaving custom args alone', () => {
+    const saved = { ...SEARCH_CONNECTOR, args: ['free-search-mcp'] }
+    expect(migrateConnectors({ connectors: [saved] }, 'win32')[0].args).toEqual(['free-search-mcp==0.18.2'])
+    expect(migrateConnectors({ connectors: [saved] }, 'darwin')[0].args).toEqual(['free-search-mcp'])
+    expect(migrateConnectors({ connectors: [{ ...saved, args: ['free-search-mcp@latest'] }] }, 'win32')[0].args).toEqual(['free-search-mcp@latest'])
+    expect(migrateConnectors({ enableSearchMcp: false }, 'win32')).toEqual([{ ...SEARCH_CONNECTOR, args: ['free-search-mcp==0.18.2'], enabled: false }])
+  })
+
   it('makes ids that every CLI accepts', () => {
     expect(connectorId('My Zotero!', [])).toBe('my-zotero')
     expect(connectorId('search', ['search'])).toBe('search-2')
@@ -107,7 +115,7 @@ describe('syncConnectors', () => {
 
     const claude = JSON.parse(readFileSync(join(dir, '.mcp.json'), 'utf8')).mcpServers
     expect(claude.mine).toEqual({ command: 'x' })
-    expect(claude.search).toEqual({ command: 'uvx', args: ['free-search-mcp'], env: SEARCH_CONNECTOR.env })
+    expect(claude.search).toEqual({ command: 'uvx', args: SEARCH_CONNECTOR.args, env: SEARCH_CONNECTOR.env })
     expect(claude.zotero).toEqual({ type: 'http', url: remote.url })
     const gemini = JSON.parse(readFileSync(join(dir, '.gemini/settings.json'), 'utf8')).mcpServers
     expect(gemini.zotero).toEqual({ httpUrl: remote.url })
@@ -115,7 +123,7 @@ describe('syncConnectors', () => {
     const toml = readFileSync(join(dir, '.codex/config.toml'), 'utf8')
     expect(toml).toContain('model = "gpt"')
     expect(toml).toContain('[mcp_servers.mine]')
-    expect(toml).toContain('[mcp_servers.search]\ncommand = "uvx"\nargs = ["free-search-mcp"]')
+    expect(toml).toContain(`[mcp_servers.search]\ncommand = "uvx"\nargs = [${(SEARCH_CONNECTOR.args ?? []).map((a) => `"${a}"`).join(', ')}]`)
     expect(toml).toContain('[mcp_servers.search.env]\nSEARCH_MCP_DOWNLOAD_DIR = "~/.cache/search-mcp/downloads"')
     expect(toml).toContain('[mcp_servers.zotero]\nurl = "http://127.0.0.1:23119/mcp"')
 

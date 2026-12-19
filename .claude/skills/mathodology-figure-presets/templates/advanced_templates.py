@@ -828,7 +828,8 @@ def performance_profile(costs, solver_labels, *, tau_max=None, log_x=True, cost_
     fig, ax = _axes(f'Performance profile · {costs.shape[0]} instances')
     taus = np.unique(np.r_[1, np.sort(finite), top])
     for k, name in enumerate(labels):
-        share = [(ratio[:, k] <= t).mean() for t in taus]
+        sorted_ratio = np.sort(ratio[:, k])
+        share = np.searchsorted(sorted_ratio, taus, side='right') / costs.shape[0]
         ax.step(taus, share, where='post', c=PALETTE[k % len(PALETTE)], lw=1.6,
                 label=f'{name}: best on {np.mean(ratio[:, k] == 1):.0%}, failed {np.mean(~np.isfinite(costs[:, k])):.0%}')
     if log_x:

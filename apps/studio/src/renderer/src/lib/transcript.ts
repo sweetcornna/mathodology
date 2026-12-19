@@ -252,7 +252,8 @@ export function buildTranscript(events: SessionEvent[]): Transcript {
 
 const EMPTY_TRANSCRIPT: Transcript = { items: [], todos: [], pending: [] }
 const byEventsRef = new WeakMap<SessionEvent[], Transcript>()
-const bySessionId = new Map<string, Transcript>()
+const folds = new Map<string, FoldState>()
+const latest = new Map<string, Transcript>()
 
 function strArrEq(a: string[], b: string[]): boolean {
   return a === b || (a.length === b.length && a.every((v, i) => v === b[i]))
@@ -278,163 +279,290 @@ function permEqual(a: PermissionItem, b: PermissionItem): boolean {
   )
 }
 
-function stabilizeNode(prev: ToolNode | undefined, next: ToolNode, stabilizedNodes: Map<string, ToolNode>): ToolNode {
-  if (!prev || prev.callId !== next.callId || prev.name !== next.name || prev.toolKind !== next.toolKind || prev.title !== next.title || prev.input !== next.input || prev.changes !== next.changes) {
-    const out = next.children.length
-      ? { ...next, children: next.children.map((c) => stabilizeNode(undefined, c, stabilizedNodes)) }
-      : next
-    stabilizedNodes.set(out.callId, out)
-    return out
-  }
-  const sameResult =
-    prev.result === next.result ||
-    (Boolean(prev.result && next.result) && prev.result!.isError === next.result!.isError && prev.result!.output === next.result!.output)
-  const sameNotes = strArrEq(prev.notes, next.notes)
-  let childrenSame = prev.children.length === next.children.length
-  const children = next.children.map((c, idx) => {
-    const sc = stabilizeNode(prev.children[idx], c, stabilizedNodes)
-    if (sc !== prev.children[idx]) childrenSame = false
-    return sc
-  })
-  if (sameResult && prev.stopped === next.stopped && sameNotes && childrenSame) {
-    stabilizedNodes.set(prev.callId, prev)
-    return prev
-  }
-  const out: ToolNode = {
-    ...next,
-    result: sameResult ? prev.result : next.result,
-    notes: sameNotes ? prev.notes : next.notes,
-    children: childrenSame ? prev.children : children
-  }
-  stabilizedNodes.set(out.callId, out)
-  return out
+/** Mutable working state of the incremental fold; snapshots handed to callers never alias `items`. */
+interface FoldState {
+  events: SessionEvent[]
+  items: Item[]
+  tools: Map<string, ToolNode>
+  /** child call id → parent call id, for calls nested inside a Task tool. */
+  parents: Map<string, string>
+  perms: Map<string, PermissionItem>
+  todos: TodoItem[]
+  turnEdits: ToolNode[]
+  turnTools: ToolNode[]
+  turnArtifacts: Map<string, GeneratedFile>
+  runningTool?: ToolNode
+  messageQuestion?: PermissionItem
+  /** Top-level call id → index of the tool group item holding it (indices are stable). */
+  topIndexByCall: Map<string, number>
+  /** Request id → index of its permission item. */
+  permIndexById: Map<string, number>
 }
 
-function fileStatsEq(a: FileStat[], b: FileStat[]): boolean {
-  return (
-    a === b ||
-    (a.length === b.length &&
-      a.every((x, i) => x.path === b[i].path && x.added === b[i].added && x.removed === b[i].removed && x.created === b[i].created))
-  )
-}
-
-function generatedEq(a: GeneratedFile[], b: GeneratedFile[]): boolean {
-  return (
-    a === b ||
-    (a.length === b.length &&
-      a.every(
-        (x, i) =>
-          x.artifactId === b[i].artifactId &&
-          x.rel === b[i].rel &&
-          x.v === b[i].v &&
-          x.kind === b[i].kind &&
-          x.origin === b[i].origin &&
-          x.added === b[i].added &&
-          x.removed === b[i].removed
-      ))
-  )
-}
-
-function stabilizeItem(prev: Item | undefined, next: Item, stabilizedNodes: Map<string, ToolNode>): Item {
-  if (!prev || prev.type !== next.type || prev.key !== next.key) {
-    if (next.type === 'tools') {
-      return { ...next, tools: next.tools.map((t) => stabilizeNode(undefined, t, stabilizedNodes)) }
-    }
-    return next
-  }
-  switch (next.type) {
-    case 'user': {
-      const p = prev as typeof next
-      return p.text === next.text && p.ts === next.ts && strArrEq(p.attachments, next.attachments) ? p : next
-    }
-    case 'text':
-    case 'thinking': {
-      const p = prev as typeof next
-      return p.text === next.text ? p : next
-    }
-    case 'notice': {
-      const p = prev as typeof next
-      return p.level === next.level && p.text === next.text && p.code === next.code && p.vars === next.vars ? p : next
-    }
-    case 'turn': {
-      const p = prev as typeof next
-      return p.ok === next.ok && p.durationMs === next.durationMs && p.summary === next.summary && p.usage === next.usage ? p : next
-    }
-    case 'changes': {
-      const p = prev as typeof next
-      return fileStatsEq(p.files, next.files) ? p : next
-    }
-    case 'generated': {
-      const p = prev as typeof next
-      return generatedEq(p.files, next.files) ? p : next
-    }
-    case 'permission': {
-      const p = prev as typeof next
-      return permEqual(p.perm, next.perm) ? p : next
-    }
-    case 'tools': {
-      const p = prev as typeof next
-      let same = p.tools.length === next.tools.length
-      const tools = next.tools.map((t, idx) => {
-        const st = stabilizeNode(p.tools[idx], t, stabilizedNodes)
-        if (st !== p.tools[idx]) same = false
-        return st
-      })
-      return same ? p : { ...next, tools }
-    }
-  }
-}
-
-function stabilizeTranscript(prev: Transcript | undefined, next: Transcript): Transcript {
-  if (!prev) return next
-  const prevByKey = new Map(prev.items.map((item) => [item.key, item]))
-  const stabilizedNodes = new Map<string, ToolNode>()
-  let itemsSame = prev.items.length === next.items.length
-  const items = next.items.map((item, i) => {
-    const out = stabilizeItem(prevByKey.get(item.key), item, stabilizedNodes)
-    if (out !== prev.items[i]) itemsSame = false
-    return out
-  })
-  const todosSame =
-    prev.todos === next.todos ||
-    (prev.todos.length === next.todos.length &&
-      prev.todos.every((x, i) => x.content === next.todos[i].content && x.status === next.todos[i].status))
-  const todos = todosSame ? prev.todos : next.todos
-  const pendingSame =
-    prev.pending === next.pending ||
-    (prev.pending.length === next.pending.length && prev.pending.every((x, i) => permEqual(x, next.pending[i])))
-  const pending = pendingSame ? prev.pending : next.pending
-  const runningTool = next.runningTool ? (stabilizedNodes.get(next.runningTool.callId) ?? next.runningTool) : undefined
-  if (itemsSame && todosSame && pendingSame && runningTool === prev.runningTool) return prev
+function newFold(events: SessionEvent[]): FoldState {
   return {
-    items: itemsSame ? prev.items : items,
-    todos,
-    pending,
-    runningTool
+    events,
+    items: [],
+    tools: new Map(),
+    parents: new Map(),
+    perms: new Map(),
+    todos: [],
+    turnEdits: [],
+    turnTools: [],
+    turnArtifacts: new Map(),
+    topIndexByCall: new Map(),
+    permIndexById: new Map()
+  }
+}
+
+function replaceToolIn(list: ToolNode[], callId: string, node: ToolNode): void {
+  for (let i = 0; i < list.length; i++) {
+    if (list[i]?.callId === callId) list[i] = node
   }
 }
 
 /**
+ * Replace one tool node with an updated copy, cloning only the path to its root and the group
+ * item that holds the root, so every untouched item and ToolNode keeps its object identity.
+ */
+function updateToolNode(state: FoldState, callId: string, change: (node: ToolNode) => ToolNode, bulk = false): void {
+  const node = state.tools.get(callId)
+  if (!node) return
+  if (bulk) {
+    // During initial bulk hydration, mutate nodes in place to stay O(n) instead of copying per event.
+    const next = change(node)
+    Object.assign(node, next)
+    if (!next.stopped) delete node.stopped
+    if (state.runningTool?.callId === callId) state.runningTool = node
+    return
+  }
+  let curId = callId
+  let cur = change(node)
+  state.tools.set(curId, cur)
+  replaceToolIn(state.turnTools, curId, cur)
+  replaceToolIn(state.turnEdits, curId, cur)
+  if (state.runningTool?.callId === curId) state.runningTool = cur
+  let parentId = state.parents.get(curId)
+  while (parentId !== undefined) {
+    const parent = state.tools.get(parentId)
+    if (!parent) break
+    const children = parent.children.map((child) => (child.callId === curId ? cur : child))
+    cur = { ...parent, children }
+    curId = parentId
+    state.tools.set(curId, cur)
+    replaceToolIn(state.turnTools, curId, cur)
+    replaceToolIn(state.turnEdits, curId, cur)
+    if (state.runningTool?.callId === curId) state.runningTool = cur
+    parentId = state.parents.get(curId)
+  }
+  const idx = state.topIndexByCall.get(curId)
+  if (idx === undefined) return
+  const item = state.items[idx]
+  if (item?.type !== 'tools') return
+  state.items[idx] = { ...item, tools: item.tools.map((tool) => (tool.callId === curId ? cur : tool)) }
+}
+
+/** Apply one persisted event to the fold; mirrors buildTranscript case for case. */
+function foldEvent(state: FoldState, e: SessionEvent, bulk = false): void {
+  const push = (item: Item): void => {
+    state.items.push(item)
+  }
+  switch (e.kind) {
+    case 'user.message':
+      state.messageQuestion = undefined
+      push({ type: 'user', key: `u${e.seq}`, text: e.text, attachments: e.attachments, ts: e.ts })
+      break
+    case 'assistant.text':
+      if (e.parentCallId) {
+        if (state.tools.has(e.parentCallId)) {
+          if (bulk) state.tools.get(e.parentCallId)!.notes.push(e.text)
+          else updateToolNode(state, e.parentCallId, (n) => ({ ...n, notes: [...n.notes, e.text] }))
+        }
+        break
+      }
+      push({ type: 'text', key: `t${e.seq}`, text: e.text })
+      break
+    case 'thinking':
+      push({ type: 'thinking', key: `k${e.seq}`, text: e.text })
+      break
+    case 'tool.call': {
+      const node: ToolNode = {
+        callId: e.callId,
+        name: e.name,
+        toolKind: e.toolKind,
+        title: e.title,
+        input: e.input,
+        changes: e.changes,
+        children: [],
+        notes: []
+      }
+      state.tools.set(e.callId, node)
+      state.turnTools.push(node)
+      if (e.toolKind === 'edit' || e.toolKind === 'write') state.turnEdits.push(node)
+      state.runningTool = node
+      const parent = e.parentCallId ? state.tools.get(e.parentCallId) : undefined
+      if (parent && e.parentCallId) {
+        state.parents.set(e.callId, e.parentCallId)
+        if (bulk) parent.children.push(node)
+        else updateToolNode(state, e.parentCallId, (p) => ({ ...p, children: [...p.children, node] }))
+        break
+      }
+      if (e.toolKind === 'todo') break // shown as the task list instead
+      const last = state.items[state.items.length - 1]
+      if (last?.type === 'tools') {
+        const idx = state.items.length - 1
+        if (bulk) last.tools.push(node)
+        else state.items[idx] = { ...last, tools: [...last.tools, node] }
+        state.topIndexByCall.set(e.callId, idx)
+      } else {
+        state.topIndexByCall.set(e.callId, state.items.length)
+        push({ type: 'tools', key: `g${e.seq}`, tools: [node] })
+      }
+      break
+    }
+    case 'tool.result': {
+      if (state.tools.has(e.callId)) {
+        updateToolNode(state, e.callId, (n) => {
+          const next: ToolNode = { ...n, result: { output: e.output, isError: e.isError } }
+          delete next.stopped
+          return next
+        }, bulk)
+      }
+      if (state.runningTool?.callId === e.callId) state.runningTool = undefined
+      break
+    }
+    case 'todo.update':
+      state.todos = e.items
+      break
+    case 'permission.request': {
+      const perm: PermissionItem = {
+        requestId: e.requestId,
+        toolName: e.toolName,
+        title: e.title,
+        input: e.input,
+        questions: e.questions,
+        questionTransport: e.questionTransport
+      }
+      // Chat questions are already shown as assistant text. The dock adds a reply field.
+      if (perm.questionTransport === 'message') state.messageQuestion = perm
+      else {
+        state.perms.set(e.requestId, perm)
+        state.permIndexById.set(e.requestId, state.items.length)
+        push({ type: 'permission', key: `p${e.seq}`, perm })
+      }
+      break
+    }
+    case 'permission.resolved': {
+      if (state.messageQuestion?.requestId === e.requestId) state.messageQuestion = undefined
+      const perm = state.perms.get(e.requestId)
+      if (perm) {
+        const next: PermissionItem = { ...perm, resolved: { allow: e.allow, always: e.always, answers: e.answers } }
+        state.perms.set(e.requestId, next)
+        const idx = state.permIndexById.get(e.requestId)
+        if (idx !== undefined) {
+          const item = state.items[idx]
+          if (item?.type === 'permission') state.items[idx] = { ...item, perm: next }
+        }
+      }
+      break
+    }
+    case 'notice':
+      push({ type: 'notice', key: `n${e.seq}`, level: e.level, text: e.text, code: e.code, vars: e.vars })
+      break
+    case 'artifact.version':
+      // Later versions in the same turn replace earlier ones; the card shows the newest.
+      state.turnArtifacts.delete(e.artifactId)
+      state.turnArtifacts.set(e.artifactId, { artifactId: e.artifactId, rel: e.rel, v: e.v, kind: e.artifactKind, origin: e.origin })
+      break
+    case 'turn.completed': {
+      for (const node of state.turnTools) {
+        if (!node.result) updateToolNode(state, node.callId, (n) => ({ ...n, stopped: true }), bulk)
+      }
+      state.turnTools = []
+      const files = mergeStats(state.turnEdits)
+      if (state.turnArtifacts.size) {
+        const stats = new Map(files.map((f) => [f.path.split(/[\\/]/).slice(-2).join('/'), f]))
+        const generated = [...state.turnArtifacts.values()].map((g) => {
+          const s = stats.get(g.rel.split('/').slice(-2).join('/'))
+          return s ? { ...g, added: s.added, removed: s.removed } : g
+        })
+        push({ type: 'generated', key: `a${e.seq}`, files: generated })
+      } else if (files.length) push({ type: 'changes', key: `c${e.seq}`, files })
+      state.turnEdits = []
+      state.turnArtifacts = new Map()
+      state.runningTool = undefined
+      push({ type: 'turn', key: `d${e.seq}`, ok: e.ok, durationMs: e.durationMs, usage: e.usage, summary: e.summary })
+      break
+    }
+    default:
+      break
+  }
+}
+
+function todosEqual(a: TodoItem[], b: TodoItem[]): boolean {
+  return a === b || (a.length === b.length && a.every((x, i) => x.content === b[i].content && x.status === b[i].status))
+}
+
+function pendingOf(state: FoldState): PermissionItem[] {
+  const pending = [...state.perms.values()].filter((p) => !p.resolved)
+  if (state.messageQuestion) pending.push(state.messageQuestion)
+  return pending
+}
+
+function pendingEqual(a: PermissionItem[], b: PermissionItem[]): boolean {
+  return a === b || (a.length === b.length && a.every((x, i) => permEqual(x, b[i])))
+}
+
+/** Whether `prev` is a prefix of `next` by event identity, i.e. the events only appended. */
+function extendsEvents(prev: SessionEvent[], next: SessionEvent[]): boolean {
+  if (next.length < prev.length) return false
+  for (let i = 0; i < prev.length; i++) {
+    if (prev[i] !== next[i]) return false
+  }
+  return true
+}
+
+/**
  * Shared memoized transcript projection across Transcript, Composer Dock, and Tasks tab.
- * Reuses the exact Transcript object for identical event arrays and preserves completed Item
- * and ToolNode object identities across appends so React.memo skips historical rows.
+ * Events only append, so each call folds just the new events onto the previous state and copies
+ * only changed tool nodes and items; untouched Item and ToolNode identities are preserved for
+ * React.memo instead of rebuilding the whole history on every streamed event.
  */
 export function projectTranscript(events: SessionEvent[], sessionId?: string): Transcript {
   if (events.length === 0) return EMPTY_TRANSCRIPT
   const cached = byEventsRef.get(events)
   if (cached) return cached
   const sid = sessionId ?? events[0]?.sessionId
-  const prev = sid ? bySessionId.get(sid) : undefined
-  const built = buildTranscript(events)
-  const projected = stabilizeTranscript(prev, built)
+  const prev = sid ? latest.get(sid) : undefined
+  let state = sid ? folds.get(sid) : undefined
+  if (!state || !extendsEvents(state.events, events)) {
+    state = newFold(events)
+    for (const e of events) foldEvent(state, e, true)
+  } else {
+    for (let i = state.events.length; i < events.length; i++) foldEvent(state, events[i])
+    state.events = events
+  }
+  const pending = pendingOf(state)
+  const todos = prev && todosEqual(prev.todos, state.todos) ? prev.todos : state.todos
+  const pendingList = prev && pendingEqual(prev.pending, pending) ? prev.pending : pending
+  const projected: Transcript = {
+    items: state.items.slice(),
+    todos,
+    pending: pendingList,
+    runningTool: state.runningTool
+  }
   byEventsRef.set(events, projected)
-  if (sid) bySessionId.set(sid, projected)
+  if (sid) {
+    folds.set(sid, state)
+    latest.set(sid, projected)
+  }
   return projected
 }
 
 /** Clear cached projection state when a session is deleted. */
 export function evictTranscript(sessionId: string): void {
-  bySessionId.delete(sessionId)
+  folds.delete(sessionId)
+  latest.delete(sessionId)
 }
 
 export function formatTokens(n: number): string {

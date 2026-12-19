@@ -3,20 +3,34 @@ import { dirname, join } from 'node:path'
 import type { Connector } from '@shared/types'
 import { readJson, writeAtomic } from './store'
 
-export const SEARCH_CONNECTOR: Connector = {
-  id: 'search',
-  name: 'Mathodology Search',
-  enabled: true,
-  command: 'uvx',
-  args: ['free-search-mcp'],
-  env: { SEARCH_MCP_DOWNLOAD_DIR: '~/.cache/search-mcp/downloads' },
-  builtin: true
+/** free-search-mcp 1.x publishes no Windows wheel, so uvx would need a Rust and CMake toolchain. */
+const WINDOWS_SEARCH_SPEC = 'free-search-mcp==0.18.2'
+
+function searchConnector(platform: NodeJS.Platform): Connector {
+  return {
+    id: 'search',
+    name: 'Mathodology Search',
+    enabled: true,
+    command: 'uvx',
+    args: [platform === 'win32' ? WINDOWS_SEARCH_SPEC : 'free-search-mcp'],
+    env: { SEARCH_MCP_DOWNLOAD_DIR: '~/.cache/search-mcp/downloads' },
+    builtin: true
+  }
 }
 
+export const SEARCH_CONNECTOR: Connector = searchConnector(process.platform)
+
 /** Settings from before connectors existed only had an on/off switch for the search server. */
-export function migrateConnectors(saved: { connectors?: Connector[]; enableSearchMcp?: boolean }): Connector[] {
-  const list = saved.connectors ?? [{ ...SEARCH_CONNECTOR, enabled: saved.enableSearchMcp ?? true }]
-  return list.some((c) => c.builtin) ? list : [SEARCH_CONNECTOR, ...list]
+export function migrateConnectors(
+  saved: { connectors?: Connector[]; enableSearchMcp?: boolean },
+  platform: NodeJS.Platform = process.platform
+): Connector[] {
+  const pinned = (c: Connector): Connector =>
+    platform === 'win32' && c.builtin && c.id === 'search' && c.command === 'uvx' && c.args?.join(' ') === 'free-search-mcp'
+      ? { ...c, args: [WINDOWS_SEARCH_SPEC] }
+      : c
+  const list = (saved.connectors ?? [{ ...searchConnector(platform), enabled: saved.enableSearchMcp ?? true }]).map(pinned)
+  return list.some((c) => c.builtin) ? list : [searchConnector(platform), ...list]
 }
 
 /** A configuration key the three CLIs accept as a server name. */

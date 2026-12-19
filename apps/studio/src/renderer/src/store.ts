@@ -496,6 +496,9 @@ export const useStudio = create<StudioState>((set, get) => {
             : [...st.sessions, s]
         }))
       })
+      const offAgents = api.on('agents:changed', () => {
+        void get().refreshAgents(true)
+      })
       const offFiles = api.on('files:changed', ({ projectId }) => {
         if (projectId !== get().activeProjectId) return
         // Throttle bursts of tool results per project: bump on the leading edge, then coalesce
@@ -531,6 +534,7 @@ export const useStudio = create<StudioState>((set, get) => {
       return () => {
         offEvents()
         offSessions()
+        offAgents()
         offFiles()
         offReviews()
         offArtifacts()

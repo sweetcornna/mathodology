@@ -23,7 +23,7 @@ const review: Review = {
   id: 'r1', sessionId: session.id, agent: 'codex', status: 'running', createdAt: 0,
   throughSeq: 0, steps: 0, findings: []
 }
-const channels = ['session:event', 'session:changed', 'files:changed', 'review:changed', 'artifacts:changed'] as const
+const channels = ['session:event', 'session:changed', 'agents:changed', 'files:changed', 'review:changed', 'artifacts:changed'] as const
 
 function mockApi() {
   const listeners = new Map<keyof StudioPushes, Set<(payload: unknown) => void>>()
@@ -149,6 +149,19 @@ describe('renderer store lifecycle', () => {
     await Promise.resolve()
     finalCleanup()
     for (const channel of channels) expect(api.count(channel), channel).toBe(0)
+  })
+
+  it('refreshes agents when the main process learns ACP models', async () => {
+    const api = mockApi()
+    const { useStudio } = await import('../src/renderer/src/store')
+    const cleanup = useStudio.getState().subscribe()
+    await useStudio.getState().init()
+    const before = api.calls('agents:detect')
+    api.emit('agents:changed', null)
+    await Promise.resolve()
+    expect(api.calls('agents:detect')).toBe(before + 1)
+    expect(api.call).toHaveBeenCalledWith('agents:detect', true)
+    cleanup()
   })
 
   it('merges buffered pushed events during history hydration in seq order without dropping or duplicating', async () => {

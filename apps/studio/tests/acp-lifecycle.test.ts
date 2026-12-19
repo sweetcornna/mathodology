@@ -2,7 +2,7 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { SessionEventBody } from '@shared/types'
 import type { SpawnedTurn, TurnRequest } from '../src/main/agents/base'
-import { acpAdapter } from '../src/main/agents/acp'
+import { acpAdapter, onAcpModelsLearned } from '../src/main/agents/acp'
 
 const spawnMock = vi.hoisted(() => vi.fn())
 vi.mock('../src/main/agents/base', async (importOriginal) => ({
@@ -78,6 +78,29 @@ beforeEach(() => { spawnMock.mockReset(); vi.useFakeTimers() })
 afterEach(() => { vi.clearAllTimers(); vi.useRealTimers() })
 
 describe('ACP permission and cancellation lifecycle', () => {
+  it('notifies listeners when an agent reports its models', async () => {
+    const learned = vi.fn()
+    const stop = onAcpModelsLearned(learned)
+    const app = server({ permissionMode: 'bypass' }, 'model-report-acp')
+    await app.initialize()
+    await app.newSession({
+      modes,
+      configOptions: [{
+        id: 'model',
+        category: 'model',
+        options: [{
+          group: 'DeepSeek',
+          name: 'DeepSeek',
+          options: [{ value: 'deepseek-flash', name: 'DeepSeek Flash' }]
+        }]
+      }]
+    })
+    expect(learned).toHaveBeenCalledWith('model-report-acp')
+    await app.respond('session/prompt', { stopReason: 'end_turn' })
+    await app.exit()
+    stop()
+  })
+
   it.each(['plan', 'ask'] as const)('does not send a prompt when switching to %s fails', async (permissionMode) => {
     const app = server({ permissionMode, resumeId: 'previous-session' })
     await app.initialize()

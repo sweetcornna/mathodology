@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url'
 import type { MenuCommand, StudioPushes } from '@shared/ipc'
 import type { Project, Settings } from '@shared/types'
 import { killAllAgents } from './agents/base'
+import { onAcpModelsLearned } from './agents/acp'
 import { AgentDetection, agentEnv, resolveBinary } from './agents/detect'
 import { ArtifactStore } from './artifacts'
 import { McpPool, migrateConnectors, syncConnectors } from './connectors'
@@ -266,6 +267,10 @@ app.whenReady().then(() => {
   if (!app.isPackaged) app.dock?.setIcon(join(app.getAppPath(), 'build/icon.png'))
   store = new Store(join(app.getPath('userData'), 'studio'))
   registerFileProtocol()
+  onAcpModelsLearned(() => {
+    detection.invalidate()
+    push('agents:changed', null)
+  })
   settings = store.loadSettings(defaultSettings())
   const legacy = settings as Settings & { enableSearchMcp?: boolean }
   settings.connectors = migrateConnectors({ connectors: settings.connectors.length ? settings.connectors : undefined, enableSearchMcp: legacy.enableSearchMcp })

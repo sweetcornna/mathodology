@@ -270,8 +270,15 @@ export function acpMcpServers(
 
 /** Models an ACP agent offered in an earlier session, by agent id; ACP has no model list without a session. */
 const learnedModels = new Map<string, ModelInfo[]>()
+const learnedListeners = new Set<(agent: string) => void>()
 
-function modelsFrom(session: Json): ModelInfo[] {
+/** Notified when an agent reports a model list other than the one it last reported. */
+export function onAcpModelsLearned(listener: (agent: string) => void): () => void {
+  learnedListeners.add(listener)
+  return () => learnedListeners.delete(listener)
+}
+
+export function modelsFrom(session: Json): ModelInfo[] {
   const models = (session.models ?? {}) as Json
   const list = Array.isArray(models.availableModels) ? (models.availableModels as Json[]) : []
   const out: ModelInfo[] = list.flatMap((m) =>
@@ -281,7 +288,15 @@ function modelsFrom(session: Json): ModelInfo[] {
     // Newer agents describe the model as a session config option instead.
     const opt = (Array.isArray(session.configOptions) ? (session.configOptions as Json[]) : []).find((o) => o.category === 'model')
     const values = Array.isArray(opt?.options) ? (opt!.options as Json[]) : []
-    for (const v of values) if (v.value) out.push({ id: String(v.value), label: String(v.name ?? v.value) })
+    for (const v of values) {
+      if (v.value) out.push({ id: String(v.value), label: String(v.name ?? v.value) })
+      else if (Array.isArray(v.options)) {
+        // Some agents group the choices (one group per provider); flatten them for Studio's flat model list.
+        for (const sub of v.options as Json[]) {
+          if (sub.value) out.push({ id: String(sub.value), label: String(sub.name ?? sub.value) })
+        }
+      }
+    }
   }
   return out.length ? [{ id: '', label: 'Default' }, ...out] : []
 }
@@ -526,7 +541,10 @@ export function acpAdapter(spec: { id: string; name: string; bins: string[]; acp
         if (interrupted || closed || finished) return
         if (sessionId) sink.nativeSession(sessionId)
         const offered = modelsFrom(session)
-        if (offered.length) learnedModels.set(id, offered)
+        if (offered.length && JSON.stringify(offered) !== JSON.stringify(learnedModels.get(id))) {
+          learnedModels.set(id, offered)
+          for (const listener of learnedListeners) listener(id)
+        }
 
         // The agent's own mode for the permission mode, its model and its reasoning level.
         const modes = (session.modes ?? {}) as Json
