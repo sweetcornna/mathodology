@@ -482,7 +482,7 @@ def booktabs_table(rows, columns, *, caption, label, align=None, notes=None, bol
     body = [' & '.join((r'\textbf{%s}' % cell(c, j)) if i in bold_rows else cell(c, j)
                        for j, c in enumerate(row)) + r' \\' for i, row in enumerate(rows)]
     header = ' & '.join(cell(c, j) for j, c in enumerate(columns)) + r' \\'
-    lines = [r'\begin{table}[htbp]', r'\centering', rf'\caption{{{caption}}}', rf'\label{{{label}}}',
+    lines = [r'\begin{table}[htbp]', r'\centering', rf'\caption{{{_tex(caption)}}}', rf'\label{{{label}}}',
              rf'\begin{{tabular}}{{{align}}}', r'\toprule', header,
              r'\midrule', *body, r'\bottomrule', r'\end{tabular}']
     if notes:

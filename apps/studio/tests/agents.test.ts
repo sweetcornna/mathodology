@@ -3,7 +3,7 @@ import type { SessionEventBody } from '@shared/types'
 import { AGENTS, agentSpec } from '../src/shared/agents'
 import { parseEnv } from '../src/shared/args'
 import { modelBrand } from '../src/shared/brands'
-import { AcpUpdateParser, acpMcpServers, autoDecision, permissionOption, pickMode } from '../src/main/agents/acp'
+import { AcpUpdateParser, acpMcpServers, autoDecision, modelsFrom, permissionOption, pickMode } from '../src/main/agents/acp'
 import { AgyStreamParser, agyArgs, agyInput, agyModels } from '../src/main/agents/agy'
 import type { TurnRequest } from '../src/main/agents/base'
 import { classifyTool, toolTitle } from '../src/main/agents/base'
@@ -439,5 +439,21 @@ describe('Agent Client Protocol', () => {
     ]
     expect(acpMcpServers(connectors, false, {})).toEqual([{ name: 'search', command: 'uvx', args: ['free-search-mcp'], env: [{ name: 'A', value: '1' }] }])
     expect(acpMcpServers(connectors, true, {})[1]).toEqual({ type: 'http', name: 'remote', url: 'https://mcp.example/mcp', headers: [] })
+  })
+
+  it('flattens grouped ACP model options', () => {
+    expect(modelsFrom({
+      configOptions: [{
+        id: 'model', category: 'model', type: 'select', currentValue: '["deepseek-account","deepseek-flash"]',
+        options: [
+          { group: 'deepseek-official', name: 'DeepSeek API', options: [{ value: '["deepseek-official","deepseek-v4-flash"]', name: 'DeepSeek-V4-Flash' }] },
+          { group: 'deepseek-account', name: 'DeepSeek Account', options: [{ value: '["deepseek-account","deepseek-flash"]', name: 'DeepSeek-V4.1-Flash' }] }
+        ]
+      }]
+    })).toEqual([
+      { id: '', label: 'Default' },
+      { id: '["deepseek-official","deepseek-v4-flash"]', label: 'DeepSeek-V4-Flash' },
+      { id: '["deepseek-account","deepseek-flash"]', label: 'DeepSeek-V4.1-Flash' }
+    ])
   })
 })

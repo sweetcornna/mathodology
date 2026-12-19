@@ -45,10 +45,12 @@ def _output_state(record: tuple[str, os.stat_result]) -> tuple[str, int, int, in
 
 def _git(ws: Workspace) -> dict | None:
     try:
-        commit = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=ws.root, capture_output=True, text=True, timeout=10)
+        commit = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=ws.root, capture_output=True, text=True,
+                                encoding='utf-8', errors='replace', timeout=10)
         if commit.returncode != 0:
             return None
-        dirty = subprocess.run(['git', 'status', '--porcelain'], cwd=ws.root, capture_output=True, text=True, timeout=10)
+        dirty = subprocess.run(['git', 'status', '--porcelain'], cwd=ws.root, capture_output=True, text=True,
+                               encoding='utf-8', errors='replace', timeout=10)
         return {'commit': commit.stdout.strip(), 'dirty': bool(dirty.stdout.strip())}
     except (OSError, subprocess.SubprocessError):
         return None

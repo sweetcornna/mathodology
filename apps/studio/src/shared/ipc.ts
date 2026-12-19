@@ -97,6 +97,7 @@ export interface StudioCalls {
 export interface StudioPushes {
   'session:event': SessionEvent
   'session:changed': Session
+  'agents:changed': null
   'files:changed': { projectId: string }
   'artifacts:changed': { projectId: string }
   'refs:progress': { projectId: string; done: number; total: number }
@@ -128,6 +129,7 @@ export { AGENT_IDS } from './agents'
 export const STUDIO_PUSH_CHANNELS = {
   'session:event': true,
   'session:changed': true,
+  'agents:changed': true,
   'files:changed': true,
   'artifacts:changed': true,
   'refs:progress': true,

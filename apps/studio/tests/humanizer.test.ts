@@ -149,8 +149,9 @@ describe('refreshSearchServer', () => {
       calls.push([cmd, ...args])
       return { code: 0, stdout: '' }
     }
-    expect(await refreshSearchServer([SEARCH_CONNECTOR], run, '/')).toBe('refreshed')
+    expect(await refreshSearchServer([{ ...SEARCH_CONNECTOR, args: ['free-search-mcp'] }], run, '/')).toBe('refreshed')
     expect(calls).toEqual([['uvx', 'free-search-mcp@latest', '--help']])
+    expect(await refreshSearchServer([{ ...SEARCH_CONNECTOR, args: ['free-search-mcp==0.18.2'] }], run, '/')).toBe('skipped')
     expect(await refreshSearchServer([{ ...SEARCH_CONNECTOR, args: ['free-search-mcp==0.9.0'] }], run, '/')).toBe('skipped')
     expect(await refreshSearchServer([{ ...SEARCH_CONNECTOR, enabled: false }], run, '/')).toBe('skipped')
     expect(calls).toHaveLength(1)

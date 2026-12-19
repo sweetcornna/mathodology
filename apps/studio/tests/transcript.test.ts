@@ -224,3 +224,72 @@ describe('shared memoized transcript projection', () => {
     evictTranscript('s1')
   })
 })
+
+describe('incremental transcript folding', () => {
+  it('matches a full rebuild at every append so streaming stays equivalent', () => {
+    const session = 'fold-equiv'
+    evictTranscript(session)
+    const list: SessionEvent[] = []
+    const push = (body: SessionEventBody): void => {
+      list.push({ ...body, sessionId: session, seq: list.length, ts: list.length })
+    }
+    const parent = 'task-1'
+    push({ kind: 'user.message', text: 'do it', attachments: [] })
+    push(call(parent, { name: 'Task', toolKind: 'task' }))
+    push(call('child-1', { parentCallId: parent }))
+    push({ kind: 'assistant.text', parentCallId: parent, blockId: 'note', text: 'working' })
+    push({ kind: 'todo.update', items: [{ content: 'step', status: 'in_progress' }] })
+    push(call('todo-1', { toolKind: 'todo', name: 'TodoWrite', title: 'Todo' }))
+    push(result('todo-1'))
+    push(result('child-1'))
+    push(call('edit-1', { toolKind: 'edit', name: 'Edit', title: 'a.py', input: { file_path: 'a.py', old_string: 'a', new_string: 'b' } }))
+    push(result('edit-1'))
+    push({ kind: 'artifact.version', artifactId: 'art-1', rel: 'figs/a.png', v: 1, artifactKind: 'figure', origin: 'tool' })
+    push({ kind: 'permission.request', requestId: 'perm-1', toolName: 'shell', title: 'Run', input: {} })
+    push({ kind: 'permission.resolved', requestId: 'perm-1', allow: true })
+    push({ kind: 'turn.completed', ok: true, usage: { inputTokens: 1 }, durationMs: 5 })
+    push({
+      kind: 'permission.request', requestId: 'message-question-x', toolName: 'question', title: 'Which?', input: null,
+      questions: [{ id: 'reply', question: 'Which?', options: [] }], questionTransport: 'message'
+    })
+    push({ kind: 'user.message', text: 'answer', attachments: [] })
+    push({
+      kind: 'permission.request', requestId: 'message-question-y', toolName: 'question', title: 'Again?', input: null,
+      questions: [{ id: 'reply', question: 'Again?', options: [] }], questionTransport: 'message'
+    })
+    push(result(parent))
+    push(result(parent, true))
+
+    for (let k = 1; k <= list.length; k++) {
+      const slice = list.slice(0, k)
+      expect(projectTranscript(slice, session)).toEqual(buildTranscript(slice))
+    }
+    evictTranscript(session)
+  })
+
+  it('hydrates bulk history linearly without mutating handed-out snapshots on later appends', () => {
+    const initial = events(
+      call('task-1', { toolKind: 'task', name: 'Task', title: 'Subagent' }),
+      call('child-1', { parentCallId: 'task-1', title: 'child' }),
+      call('sib-1', { title: 'sibling' }),
+      result('child-1'),
+      { kind: 'turn.completed', ok: true }
+    )
+    const snap = projectTranscript(initial, 'sX')
+    expect(snap).toEqual(buildTranscript(initial))
+    const cloned = structuredClone(snap)
+
+    const extended = [
+      ...initial,
+      ...events(
+        call('next-1', { title: 'next' }),
+        result('next-1'),
+        { kind: 'turn.completed', ok: true }
+      ).map((e, i) => ({ ...e, seq: initial.length + i, ts: initial.length + i }))
+    ]
+    const nextSnap = projectTranscript(extended, 'sX')
+    expect(nextSnap).toEqual(buildTranscript(extended))
+    expect(snap).toEqual(cloned)
+    evictTranscript('sX')
+  })
+})
